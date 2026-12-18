@@ -1,0 +1,28 @@
+# commerce-swarm-eagents' checks on every push and pull request: compile (warnings are errors), xref,
+# dialyzer and the tests. The commerce test runs its 404 check here (eagent's commerce is
+# not on the path); the cluster wallet test needs epmd, started first.
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          rebar3-version: "3.24"
+      - name: dialyzer's PLT, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/rebar3
+            _build/default/*_plt
+          key: plt-otp27-${{ hashFiles('rebar.config') }}
+      - run: epmd -daemon
+      - run: rebar3 compile
+      - run: rebar3 xref
+      - run: rebar3 dialyzer
+      - run: rebar3 eunit

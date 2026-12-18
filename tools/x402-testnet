@@ -1,0 +1,47 @@
+#!/usr/bin/env escript
+%% -*- erlang -*-
+%% One real purchase on Base Sepolia (test USDC, no real money): an eSE seller whose
+%% facilitator is x402.org, and an eSE buyer whose wallet signs through a typed-data
+%% signer (eagent's tools/commerce/eagent-signer, holding a funded test key). The
+%% seller and buyer run in this VM, the buyer paying the seller over x402 as over HTTP.
+%%
+%%   SIGNER_URL=http://127.0.0.1:8425 SIGNER_ADDRESS=0x... SIGNER_TOKEN=... \
+%%   PAY_TO=0x... [AMOUNT=10000] [FACILITATOR=https://x402.org/facilitator] tools/x402-testnet
+%%
+%% AMOUNT: USDC units (10000 = 0.01 USDC). docs/guide.md, "A settled payment", has the steps.
+main(_) ->
+    Root = filename:dirname(filename:dirname(filename:absname(escript:script_name()))),
+    true = code:add_patha(filename:join(Root, "_build/default/lib/ese/ebin")),
+    Env = fun(K, D) -> case os:getenv(K) of false when D =:= none -> fail(K); false -> D; V -> list_to_binary(V) end end,
+    Signer = #{url => Env("SIGNER_URL", none), address => Env("SIGNER_ADDRESS", none),
+               token => Env("SIGNER_TOKEN", none)},
+    PayTo = Env("PAY_TO", none),
+    Amount = binary_to_integer(Env("AMOUNT", <<"10000">>)),
+    application:load(ese),
+    [application:set_env(ese, K, V) || {K, V} <- [{entity, cse_sales_entity}, {safety_rules, cse_sales_rules},
+        {metrics, false}]],
+    ok = application:set_env(cse, x402, #{pay_to => PayTo, facilitator => {http, Env("FACILITATOR", <<"https://x402.org/facilitator">>)},
+                                          resource_base => <<"http://cse.test">>}),
+    {ok, _} = ese_sup:start_link(),
+    {ok, _} = cse_sales:start_link(),
+    {ok, _} = cse_sales:add_product(#{product => <<"probe">>, name => <<"Testnet probe">>, stock => 10,
+                                      price => Amount, sellers => 1, protocols => [x402]}),
+    {ok, _} = cse_wallet:start_link(),
+    ok = cse_wallet:open(<<"buyer">>, #{signer => {cse_signer_typed, Signer}, max_per_payment => Amount,
+                                       max_per_period => 10 * Amount}),
+    Shop = fun(M, <<"http://ese.test", Path/binary>>, H, B) ->
+                   {S, Hs, Body} = cse_x402:handle(#{method => M, path => Path, headers => H, body => B,
+                                                     peer => <<"127.0.0.1">>}),
+                   {ok, S, Hs, iolist_to_binary(json:encode(Body))}
+           end,
+    io:format("buying 1 x probe for ~b USDC units from ~s, paid by ~s~n", [Amount, PayTo, maps:get(address, Signer)]),
+    case cse_x402_client:request(<<"buyer">>, <<"POST">>, <<"http://ese.test/orders">>,
+                                 #{<<"sku">> => <<"probe">>, <<"qty">> => 1}, #{http => Shop}) of
+        {ok, #{status := 201, receipt := #{<<"transaction">> := Tx}}} ->
+            io:format("settled: ~s~nhttps://sepolia.basescan.org/tx/~s~n", [Tx, Tx]);
+        Other ->
+            io:format("not settled: ~p~n", [Other]),
+            halt(1)
+    end.
+
+fail(K) -> io:format(standard_error, "~s is needed (see the header)~n", [K]), halt(2).
