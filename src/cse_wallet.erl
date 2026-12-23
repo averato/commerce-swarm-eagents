@@ -13,6 +13,12 @@
 %%   approve_above    above this amount a payment needs approve's ok (none)
 %%   approve          fun(Buyer, Accepted, Resource) -> ok | {error, Why}: a person,
 %%                    or eagent's approvals; without it, a payment above approve_above is refused
+%%   channels         x402's batch-settlement, when a seller offers it (preferred then):
+%%                    #{deposit (what a channel's deposit is at least), max_deposit (the most one
+%%                    deposit may be), max_withdraw_delay_s (the longest a deposit may be locked,
+%%                    86400)}; the signer must sign typed data (cse_signer_typed). The budget
+%%                    counts each payment's price, as for exact; a deposit is the buyer's money
+%%                    in escrow, bounded by max_deposit (cse_buyer_channels)
 %%
 %% A payment, pay/3: the rules (check/3, a pure function of the policy, the
 %% requirement and what was spent this period), the approval when one is
@@ -47,7 +53,8 @@
 -module(cse_wallet).
 -behaviour(gen_server).
 
--export([start_link/0, open/2, close/1, policy/1, check/3, choose/2, pay/3, commit/2, refund/1, spent/1, stats/0]).
+-export([start_link/0, open/2, close/1, policy/1, check/3, choose/2, pay/3, commit/2, refund/1, outcome_unknown/1,
+         spent/1, stats/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(POLICIES, cse_wallet_policies).    %% {Buyer, Policy}
@@ -74,10 +81,10 @@ policy(Buyer) ->
     end.
 
 %% The rules a payment is judged by: ok | {error, ReasonCodes}.
-check(Pol, #{<<"scheme">> := S, <<"network">> := N, <<"asset">> := A, <<"payTo">> := To, <<"amount">> := Amt}, Spent) ->
+check(Pol, #{<<"scheme">> := S, <<"network">> := N, <<"asset">> := A, <<"payTo">> := To, <<"amount">> := Amt} = A0, Spent) ->
     case catch binary_to_integer(Amt) of
         X when is_integer(X), X > 0 ->
-            case [R || {R, true} <- [{unsupported_scheme, S =/= <<"exact">>},
+            case [R || {R, true} <- [{unsupported_scheme, not scheme_ok(S, A0, Pol)},
                                      {network_not_allowed, not allowed(N, maps:get(networks, Pol))},
                                      {asset_not_allowed, not allowed(A, maps:get(assets, Pol))},
                                      {payee_not_allowed, not allowed(To, maps:get(pay_to, Pol))},
@@ -91,6 +98,14 @@ check(Pol, #{<<"scheme">> := S, <<"network">> := N, <<"asset">> := A, <<"payTo">
 check(_, _, _) ->
     {error, [malformed]}.
 
+%% exact always; batch-settlement with a channels policy, a typed-data signer, a receiver
+%% authorizer named and a withdraw delay the policy accepts
+scheme_ok(<<"exact">>, _, _) -> true;
+scheme_ok(<<"batch-settlement">>, #{<<"extra">> := #{<<"receiverAuthorizer">> := RA, <<"withdrawDelay">> := Wd}},
+          #{channels := Ch, signer := {cse_signer_typed, _}}) when is_binary(RA), is_integer(Wd) ->
+    Wd =< maps:get(max_withdraw_delay_s, Ch, 86400);
+scheme_ok(_, _, _) -> false.
+
 allowed(_, any) -> true;
 allowed(V, L) -> lists:member(string:lowercase(V), [string:lowercase(X) || X <- L]).
 
@@ -99,7 +114,13 @@ choose(Buyer, Accepts) when is_list(Accepts) ->
     case policy(Buyer) of
         {ok, Pol} ->
             Spent = spent_now(Buyer, Pol),
-            case [{A, check(Pol, A, Spent)} || A <- Accepts] of
+            %% batch-settlement first when the policy has channels: no transfer per payment
+            Ordered = case is_map_key(channels, Pol) of
+                true -> [A || #{<<"scheme">> := <<"batch-settlement">>} = A <- Accepts]
+                        ++ [A || A <- Accepts, maps:get(<<"scheme">>, A, none) =/= <<"batch-settlement">>];
+                false -> Accepts
+            end,
+            case [{A, check(Pol, A, Spent)} || A <- Ordered] of
                 [] -> {error, [nothing_to_pay]};
                 Checked ->
                     case [A || {A, ok} <- Checked] of
@@ -119,7 +140,8 @@ pay(Buyer, Accepted, Resource) ->
                 ok ->
                     case reserve(Buyer, Accepted, Pol) of
                         {ok, Hold} ->
-                            case cse_signer:sign(Signer, Accepted, Resource) of
+                            case sign(Buyer, Signer, Accepted, Resource, Pol) of
+                                {ok, Payload, Channel} -> {ok, Payload, Hold#{channel => Channel}};
                                 {ok, Payload} -> {ok, Payload, Hold};
                                 {error, Why} -> refund(Hold), refused(Buyer, Accepted, [signer]), {error, {signer, Why}}
                             end;
@@ -129,6 +151,12 @@ pay(Buyer, Accepted, Resource) ->
             end;
         E -> E
     end.
+
+%% a batch-settlement payment from the buyer's channel with that seller; any other, the signer's
+sign(Buyer, Signer, #{<<"scheme">> := <<"batch-settlement">>} = Accepted, _Resource, #{channels := Ch}) ->
+    cse_buyer_channels:payload(Buyer, Signer, Accepted, Ch);
+sign(_Buyer, Signer, Accepted, Resource, _Pol) ->
+    cse_signer:sign(Signer, Accepted, Resource).
 
 %% shares: this node's share short, the peers' unused share asked for (by this caller,
 %% never by a wallet of another: no two wallets wait on each other), then once more
@@ -180,10 +208,20 @@ refused(Buyer, Accepted, Rs) ->
                       reason_codes => Rs}).
 
 %% It was settled (Receipt: the seller's PAYMENT-RESPONSE, or A2A's receipt).
-commit(Hold, Receipt) -> call({commit, Hold, Receipt}).
+commit(Hold, Receipt) ->
+    _ = is_map_key(channel, Hold) andalso cse_buyer_channels:settled(maps:get(channel, Hold), Receipt),
+    call({commit, Hold, Receipt}).
+
+%% Its outcome is not known (the hold stays, for a resend): a batch-settlement channel moves
+%% past it, never reusing its voucher's ceiling.
+outcome_unknown(Hold) ->
+    _ = is_map_key(channel, Hold) andalso cse_buyer_channels:unknown(maps:get(channel, Hold)),
+    ok.
 
 %% It was not paid: its amount back in the period's budget.
-refund(Hold) -> call({refund, Hold}).
+refund(Hold) ->
+    _ = is_map_key(channel, Hold) andalso cse_buyer_channels:not_paid(maps:get(channel, Hold)),
+    call({refund, Hold}).
 
 %% This period's spending: #{spent, budget, left, period_s}
 spent(Buyer) ->
@@ -226,7 +264,11 @@ call_leader(Msg) ->
 %% to both, never resolved by killing a wallet. A new leader starts from every node's
 %% copy, the larger of each spending (never less than any side saw), and gives the
 %% result to all; a wallet that is not the leader takes the leader's copy once.
+%% Only once global has synced with every connected node: a node just connected is not in
+%% global's view yet, so each side would register itself and lead (two budgets) until global
+%% found the conflict.
 lead() ->
+    ok = global:sync(),
     case global:whereis_name(?LEADER) of
         undefined ->
             case global:register_name(?LEADER, self(), fun global:notify_all_name/3) of
@@ -306,6 +348,7 @@ init([]) ->
     _ = ets:new(?SPENT, [named_table, protected, set, {read_concurrency, true}]),
     _ = ets:new(?SHARES, [named_table, protected, set, {read_concurrency, true}]),
     _ = ets:new(?REPORTS, [named_table, protected, set, {read_concurrency, true}]),
+    ok = cse_buyer_channels:init(),
     case application:get_env(ese, store_dir) of
         {ok, Dir} ->
             File = filename:join(Dir, "wallet-spent.dets"),

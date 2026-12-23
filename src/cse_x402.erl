@@ -53,7 +53,8 @@
 %% or uses cse_x402_httpd.
 -module(cse_x402).
 
--export([handle/1, requirements/2, order_id/1, encode/1, decode/1]).
+-export([handle/1, requirements/2, upto_requirements/2, batch_requirements/2, order_id/1, encode/1, decode/1]).
+-export([facilitator_call/3]).
 -export([reconcile_payment/2, refund/1]).
 -export([purchase/3, purchase/4, payment_required/3, sold/0, sold/1, sale/1, reason/1, cfg/1]).
 
@@ -72,17 +73,14 @@ route(<<"GET">>, [<<"catalog">>, Sku], _) ->
     {200, #{}, item(sold(Sku))};
 route(<<"POST">>, [<<"orders">>], #{body := Raw} = Req) ->
     order(body(Raw), maps:get(<<"payment-signature">>, maps:get(headers, Req, #{}), undefined), Req);
-%% a fair drop's entries (cse_drop): the winner is the payer of the payment that claims
-route(<<"POST">>, [<<"drops">>, Id, <<"entries">>], #{body := Raw}) ->
-    case body(Raw) of
-        #{<<"buyer">> := B} when is_binary(B) ->
-            case catch cse_drop:enter(Id, B) of
-                {ok, entered} -> {202, #{}, #{drop => Id, buyer => B, status => entered}};
-                {error, {not_entering, Ph}} -> {409, #{}, #{error => <<"not entering">>, phase => Ph}};
-                {error, unknown_drop} -> {404, #{}, #{error => <<"unknown drop">>}};
-                _ -> {404, #{}, #{error => <<"no drops here">>}}
-            end;
-        _ -> {400, #{}, #{error => <<"an entry needs {\"buyer\": its payer address}">>}}
+%% a fair drop's entries (cse_drop): the winner is the payer of the payment that claims;
+%% with an entry fee, the entry is a payment too, its payer the entry
+route(<<"POST">>, [<<"drops">>, Id, <<"entries">>], #{body := Raw} = Req) ->
+    case catch cse_drop:entry_fee(Id) of
+        {ok, {Fee, P}} -> paid_entry(Id, sold(P), Fee, maps:get(<<"payment-signature">>, maps:get(headers, Req, #{}), undefined));
+        {ok, undefined} -> free_entry(Id, Raw);
+        {error, unknown_drop} -> {404, #{}, #{error => <<"unknown drop">>}};
+        _ -> {404, #{}, #{error => <<"no drops here">>}}
     end;
 route(<<"GET">>, [<<"drops">>, Id], _) ->
     case catch cse_drop:info(Id) of
@@ -98,13 +96,115 @@ route(<<"GET">>, [<<"drops">>, Id, <<"entries">>, B], _) ->
 route(_, _, _) ->
     {404, #{}, #{error => <<"not found">>}}.
 
+free_entry(Id, Raw) ->
+    case body(Raw) of
+        #{<<"buyer">> := B} when is_binary(B) ->
+            case catch cse_drop:enter(Id, B) of
+                {ok, entered} -> {202, #{}, #{drop => Id, buyer => B, status => entered}};
+                {error, {not_entering, Ph}} -> {409, #{}, #{error => <<"not entering">>, phase => Ph}};
+                {error, unknown_drop} -> {404, #{}, #{error => <<"unknown drop">>}};
+                _ -> {404, #{}, #{error => <<"no drops here">>}}
+            end;
+        _ -> {400, #{}, #{error => <<"an entry needs {\"buyer\": its payer address}">>}}
+    end.
+
+%% An entry with a fee: the payment (the fee, exact) verified and settled before the entry,
+%% whose buyer is the payer the facilitator proved, so an entry costs its fee and proves the
+%% address it claims. Nothing is charged for a buyer already in, or a window not open.
+paid_entry(Id, Prod, Fee, undefined) ->
+    entry_required(Id, Prod, Fee, <<"PAYMENT-SIGNATURE header is required: this drop's entries have a fee">>);
+paid_entry(Id, Prod, Fee, Sig) ->
+    Req = (requirements(Prod#{price := Fee}, 1)),
+    case payload(Sig) of
+        #{<<"accepted">> := Acc, <<"payload">> := #{<<"authorization">> := #{<<"from">> := F}}} = Payload
+          when is_binary(F) ->
+            B = string:lowercase(F),
+            case matches(Acc, Req) of
+                false -> entry_required(Id, Prod, Fee, <<"the payment does not pay this drop's entry fee">>);
+                true -> paid_entry(Id, Prod, Fee, B, Payload, Req)
+            end;
+        _ -> entry_required(Id, Prod, Fee, <<"invalid_payload">>)
+    end.
+
+paid_entry(Id, Prod, Fee, B, Payload, Req) ->
+    case {pending_fee(Id, B, Payload), cse_drop:may_enter(Id, B)} of
+        {{paid, Receipt}, _} -> entered(Id, B, Receipt);
+        {unknown, _} -> fee_unknown(Id, B);
+        {_, {already, St}} -> {200, #{}, #{drop => Id, buyer => B, status => St}};
+        {_, {error, {not_entering, Ph}}} -> {409, #{}, #{error => <<"not entering">>, phase => Ph}};
+        {_, {error, _}} -> {404, #{}, #{error => <<"unknown drop">>}};
+        {_, ok} ->
+            case verify(Payload, Req) of
+                ok ->
+                    case settle(Payload, Req) of
+                        {ok, Receipt} -> entered(Id, B, Receipt);
+                        {error, Why} -> entry_required(Id, Prod, Fee, reason(Why));
+                        {unknown, _, _} ->
+                            ok = cse_drop:fee_unknown(Id, B, {Payload, Req}),
+                            fee_unknown(Id, B)
+                    end;
+                {error, {invalid_payment, Why}} -> entry_required(Id, Prod, Fee, reason(Why))
+            end
+    end.
+
+%% a fee sent before whose settlement did not answer, asked about first: {paid, Receipt} |
+%% unknown | none (none known: go on with this payment). Still unknown, a new payment goes on
+%% only once the old one can no longer settle (past its validBefore), the old one left to a
+%% person (event drop_fee_unknown): else a buyer whose lost settlement never paid could never enter.
+pending_fee(Id, B, Payload) ->
+    case cse_drop:fee_pending(Id, B) of
+        {ok, {P0, R0}} ->
+            case reconcile_payment(P0, R0) of
+                {paid, R} -> {paid, receipt(R, R0)};
+                unknown ->
+                    case auth(P0, <<"nonce">>) =/= auth(Payload, <<"nonce">>) andalso
+                         erlang:system_time(second) >= binary_to_integer(auth(P0, <<"validBefore">>)) of
+                        true ->
+                            ese_events:emit(drop_fee_unknown, warning, [],
+                                            #{drop => Id, buyer => B, nonce => auth(P0, <<"nonce">>)}),
+                            ok = cse_drop:fee_clear(Id, B),
+                            none;
+                        false -> unknown
+                    end;
+                _ -> ok = cse_drop:fee_clear(Id, B), none
+            end;
+        none -> none
+    end.
+
+auth(#{<<"payload">> := #{<<"authorization">> := A}}, K) -> maps:get(K, A, <<"0">>).
+
+receipt(R, Req) -> R#{<<"amount">> => maps:get(<<"amount">>, Req), <<"asset">> => maps:get(<<"asset">>, Req)}.
+
+entered(Id, B, Receipt) ->
+    case cse_drop:enter_paid(Id, B, Receipt) of
+        {ok, entered} ->
+            {202, #{<<"payment-response">> => encode(Receipt)}, #{drop => Id, buyer => B, status => entered}};
+        {error, {not_entering, Ph}} ->
+            {409, #{<<"payment-response">> => encode(Receipt)},
+             #{error => <<"the window closed as the fee was paid: the fee will be refunded">>, phase => Ph}};
+        {error, _} -> {404, #{}, #{error => <<"unknown drop">>}}
+    end.
+
+fee_unknown(Id, B) ->
+    {502, #{}, #{error => <<"the fee's settlement did not answer: send the same payment again">>,
+                 drop => Id, buyer => B, code => payment_outcome_unknown}}.
+
+entry_required(Id, Prod, Fee, Error) ->
+    Body = #{<<"x402Version">> => ?V, <<"error">> => Error,
+             <<"resource">> => #{<<"url">> => iolist_to_binary([cfg(resource_base), "/drops/", Id, "/entries"]),
+                                 <<"description">> => <<"an entry to drop ", Id/binary>>,
+                                 <<"mimeType">> => <<"application/json">>},
+             <<"accepts">> => [requirements(Prod#{price := Fee}, 1)], <<"extensions">> => #{}},
+    {402, #{<<"payment-required">> => encode(Body)}, Body}.
+
 order(#{<<"qty">> := Q} = B, Sig, HttpReq) when is_integer(Q), Q > 0 ->
     Prod = sold(maps:get(<<"sku">>, B, maps:get(<<"product">>, B, undefined))),
     case Sig of
         undefined ->
-            case cse_sales:quote(maps:get(product, Prod), Q) of
-                {ok, #{available := false}} -> result({error, sold_out}, Prod, Q);
-                _ -> required(Prod, Q, <<"PAYMENT-SIGNATURE header is required">>)
+            %% sold out only when no node selling it has any (sales_nodes), not this one's slice
+            case cse_sales:available(maps:get(product, Prod)) of
+                false -> result({error, sold_out}, Prod, Q);
+                true -> required(Prod, Q, <<"PAYMENT-SIGNATURE header is required">>)
             end;
         _ -> paid(Prod, Q, HttpReq, payload(Sig))
     end;
@@ -122,7 +222,8 @@ paid(Prod, Q, HttpReq, Payload) ->
 purchase(Prod, Q, Payload) -> purchase(Prod, Q, Payload, #{}).
 
 %% Ctx: #{request => the HTTP request it came in} (its peer and headers: the desk's
-%% per-buyer rate is not keyed on the payment's own, unverified payer)
+%% per-buyer rate is not keyed on the payment's own, unverified payer), protocol (what
+%% the sales feed says it was sold over: x402, or a2a for an A2A purchase)
 purchase(Prod, Q, #{<<"accepted">> := Acc,
                     <<"payload">> := #{<<"authorization">> := #{<<"from">> := F, <<"nonce">> := N}}} = Payload, Ctx)
   when is_binary(F), is_binary(N) ->
@@ -133,12 +234,77 @@ purchase(Prod, Q, #{<<"accepted">> := Acc,
         true ->
             Order = #{order => order_id(Payload), product => maps:get(product, Prod), qty => Q,
                       price => maps:get(price, Prod), buyer => string:lowercase(F),
+                      protocol => maps:get(protocol, Ctx, <<"x402">>),
                       rate_key => rate_key(maps:get(request, Ctx, #{}), string:lowercase(F))},
             cse_sales:buy(Order, #{check => fun() -> verify(Payload, Req) end,
                                    pay => fun(_Res) -> settle(Payload, Req) end})
     end;
+%% x402's upto (Permit2, a ceiling signed): as many as can be held, at least one, verified
+%% at the ceiling (Qty's price) and settled for what was held, never more (schemes: upto)
+purchase(Prod, Q, #{<<"accepted">> := #{<<"scheme">> := <<"upto">>} = Acc,
+                    <<"payload">> := #{<<"permit2Authorization">> := #{<<"from">> := F, <<"nonce">> := N}}} = Payload, Ctx)
+  when is_binary(F), is_binary(N) ->
+    Max = upto_requirements(Prod, Q),
+    case lists:member(upto, cfg(schemes)) andalso matches(Acc, Max) of
+        false ->
+            {error, mismatch};
+        true ->
+            Order = #{order => order_id(Payload), product => maps:get(product, Prod), qty => Q, up_to => true,
+                      price => maps:get(price, Prod), buyer => string:lowercase(F),
+                      protocol => maps:get(protocol, Ctx, <<"x402">>),
+                      rate_key => rate_key(maps:get(request, Ctx, #{}), string:lowercase(F))},
+            cse_sales:buy(Order, #{check => fun() -> verify(Payload, Max) end,
+                                   pay => fun(#{total := T}) ->
+                                              settle(Payload, Max#{<<"amount">> := integer_to_binary(atomic(Prod, T))})
+                                          end})
+    end;
+%% x402's batch-settlement (cse_channels): a deposit with its first voucher, or a voucher on
+%% a channel already funded; the voucher checked (the next one, and the facilitator's
+%% /verify), the order sold on it, a deposit settled into escrow. A channel's orders go one
+%% at a time: another in flight is busy (409, try again). (schemes: batch)
+purchase(Prod, Q, #{<<"accepted">> := #{<<"scheme">> := <<"batch-settlement">>} = Acc,
+                    <<"payload">> := #{<<"type">> := T, <<"channelConfig">> := #{<<"payer">> := F} = Cfg,
+                                       <<"voucher">> := #{<<"channelId">> := Cid}}} = Payload, Ctx)
+  when (T =:= <<"deposit">> orelse T =:= <<"voucher">>), is_binary(F), is_binary(Cid) ->
+    Req = batch_requirements(Prod, Q),
+    Owner = cse_channels:owner(Cid),
+    case lists:member(batch, cfg(schemes)) andalso matches(Acc, Req) andalso our_channel(Cfg, Req) of
+        false ->
+            {error, mismatch};
+        %% another node decides this channel's orders (sales_nodes): there, once (never forwarded again)
+        true when Owner =/= node(), not is_map_key(forwarded, Ctx) ->
+            case catch erpc:call(Owner, ?MODULE, purchase, [Prod, Q, Payload, Ctx#{forwarded => true}], 60_000) of
+                {'EXIT', _} -> {error, channel_owner_unavailable};
+                Answer -> Answer
+            end;
+        true ->
+            case cse_channels:lock(Cid) of
+                false -> {error, channel_busy};
+                true ->
+                    try
+                        Order = #{order => order_id(Payload), product => maps:get(product, Prod), qty => Q,
+                                  price => maps:get(price, Prod), buyer => string:lowercase(F),
+                                  protocol => maps:get(protocol, Ctx, <<"x402">>),
+                                  rate_key => rate_key(maps:get(request, Ctx, #{}), string:lowercase(F))},
+                        cse_sales:buy(Order, #{check => fun() -> cse_channels:check(Payload, Req) end,
+                                               pay => fun(_Res) -> cse_channels:charge(Payload, Req) end})
+                    after
+                        cse_channels:unlock(Cid)
+                    end
+            end
+    end;
 purchase(_Prod, _Q, _, _) ->
     {error, invalid_payload}.
+
+%% a channel paying this seller: its receiver, receiver authorizer and token ours, its
+%% withdraw delay at least ours (the time the desk has to claim before a buyer leaves)
+our_channel(#{<<"receiver">> := Rcv, <<"receiverAuthorizer">> := Auth, <<"token">> := Tok,
+              <<"withdrawDelay">> := Wd}, #{<<"payTo">> := PayTo, <<"asset">> := Asset,
+                                            <<"extra">> := #{<<"receiverAuthorizer">> := Ours, <<"withdrawDelay">> := Min}})
+  when is_binary(Rcv), is_binary(Auth), is_binary(Tok), is_integer(Wd) ->
+    string:lowercase(Rcv) =:= string:lowercase(PayTo) andalso string:lowercase(Auth) =:= string:lowercase(Ours)
+        andalso string:lowercase(Tok) =:= string:lowercase(Asset) andalso Wd >= Min;
+our_channel(_, _) -> false.
 
 result({ok, Sale}, _Prod, _Q) ->
     #{receipt := Receipt} = Sale,
@@ -148,6 +314,22 @@ result({busy, Ms}, _Prod, _Q) ->
      #{error => <<"busy: try again later">>}};
 result({error, {payment_failed, Why}}, Prod, Q) ->
     required(Prod, Q, reason(Why));
+result({error, {invalid_payment, {cumulative_mismatch, Cid}}}, Prod, Q) ->
+    %% x402's corrective 402: the channel as the desk has it, for the buyer to resync
+    B0 = payment_required(Prod, Q, <<"invalid_batch_settlement_evm_cumulative_amount_mismatch">>),
+    Accepts = [case A of
+                   #{<<"scheme">> := <<"batch-settlement">>, <<"extra">> := X} ->
+                       A#{<<"extra">> := X#{<<"channelState">> => cse_channels:channel_state(Cid),
+                                            <<"voucherState">> => cse_channels:voucher_state(Cid)}};
+                   _ -> A
+               end || A <- maps:get(<<"accepts">>, B0)],
+    Body = B0#{<<"accepts">> := Accepts},
+    {402, #{<<"payment-required">> => encode(Body)}, Body};
+result({error, channel_owner_unavailable}, _Prod, _Q) ->
+    {503, #{<<"retry-after">> => <<"5">>}, #{error => <<"the node that keeps this channel does not answer: try again">>,
+                                             code => channel_owner_unavailable}};
+result({error, channel_busy}, _Prod, _Q) ->
+    {409, #{}, #{error => <<"another order on this channel is in flight: send this one again">>, code => channel_busy}};
 result({error, {invalid_payment, Why}}, Prod, Q) ->
     required(Prod, Q, reason(Why));
 result({error, [price_changed]}, Prod, Q) ->
@@ -201,7 +383,28 @@ payment_required(#{name := Name} = Prod, Q, Error) ->
              <<"resource">> => #{<<"url">> => iolist_to_binary([cfg(resource_base), "/orders"]),
                                  <<"description">> => iolist_to_binary([integer_to_binary(Q), " x ", Name]),
                                  <<"mimeType">> => <<"application/json">>},
-             <<"accepts">> => [requirements(Prod, Q)], <<"extensions">> => #{}}.
+             <<"accepts">> => [requirements(Prod, Q)] ++ [upto_requirements(Prod, Q) || lists:member(upto, cfg(schemes))]
+                              ++ [batch_requirements(Prod, Q) || lists:member(batch, cfg(schemes)),
+                                                                 cse_channels:receiver_authorizer() =/= undefined],
+             <<"extensions">> => #{}}.
+
+%% upto's PaymentRequirements: Qty's price the ceiling; extra names the facilitator,
+%% whom the client's Permit2 witness lets settle it (upto_facilitator_address)
+upto_requirements(Prod, Qty) ->
+    R = requirements(Prod, Qty),
+    R#{<<"scheme">> => <<"upto">>,
+       <<"extra">> => (maps:get(<<"extra">>, R))#{<<"facilitatorAddress">> => cfg(upto_facilitator_address)}}.
+
+%% batch-settlement's PaymentRequirements: the order's price; extra names the receiver
+%% authorizer, the least withdraw delay, the deposit transfer (EIP-3009) and the least deposit
+batch_requirements(Prod, Qty) ->
+    R = requirements(Prod, Qty),
+    Env = application:get_env(cse, x402, #{}),
+    R#{<<"scheme">> => <<"batch-settlement">>,
+       <<"extra">> => (maps:get(<<"extra">>, R))#{<<"receiverAuthorizer">> => cse_channels:receiver_authorizer(),
+                                                  <<"withdrawDelay">> => maps:get(batch_withdraw_delay_s, Env, 3600),
+                                                  <<"assetTransferMethod">> => <<"eip3009">>,
+                                                  <<"minDeposit">> => maps:get(batch_min_deposit, Env, <<"1000000">>)}}.
 
 %% The payment pays exactly this requirement: scheme, network, amount, asset, payee.
 matches(Acc, Req) when is_map(Acc) ->
@@ -214,7 +417,13 @@ same(_, A, B) -> A =:= B.
 
 %% One order per payment: its payer and nonce.
 order_id(#{<<"payload">> := #{<<"authorization">> := #{<<"from">> := F, <<"nonce">> := N}}}) ->
-    <<"x402-", (binary:encode_hex(crypto:hash(sha256, [string:lowercase(F), $:, N]), lowercase))/binary>>.
+    <<"x402-", (binary:encode_hex(crypto:hash(sha256, [string:lowercase(F), $:, N]), lowercase))/binary>>;
+%% upto's: Permit2's nonce, its own namespace (it is not EIP-3009's)
+order_id(#{<<"payload">> := #{<<"permit2Authorization">> := #{<<"from">> := F, <<"nonce">> := N}}}) ->
+    <<"x402-", (binary:encode_hex(crypto:hash(sha256, [string:lowercase(F), ":permit2:", N]), lowercase))/binary>>;
+%% batch-settlement's: its channel and its voucher's ceiling (each voucher is one charge)
+order_id(#{<<"payload">> := #{<<"voucher">> := #{<<"channelId">> := Cid, <<"maxClaimableAmount">> := M}}}) ->
+    <<"x402-", (binary:encode_hex(crypto:hash(sha256, [string:lowercase(Cid), ":batch:", M]), lowercase))/binary>>.
 
 payload(Sig) ->
     case catch decode(Sig) of
@@ -261,9 +470,12 @@ reconcile_payment(Payload, Req) ->
     Mod = cfg(facilitator),
     Knows = is_atom(Mod) andalso Mod =/= undefined andalso
             code:ensure_loaded(Mod) =:= {module, Mod} andalso erlang:function_exported(Mod, status, 2),
+    Upto = maps:get(<<"scheme">>, Req, <<"exact">>) =:= <<"upto">>,
     case {Knows, cfg(chain_rpc)} of
         {true, _} -> Mod:status(Payload, Req);
         {false, undefined} -> settle_again(Payload, Req);
+        %% the chain lookup reads EIP-3009's nonces; a Permit2 one is the facilitator's to settle once
+        {false, _} when Upto -> settle_again(Payload, Req);
         {false, Rpc} -> on_chain(Rpc, Payload, Req)
     end.
 
@@ -308,8 +520,20 @@ settle_again(Payload, Req) ->
 %% an cse_signer: eSE holds no key) and settled by the facilitator. A refund payment
 %% once signed is sent again until it settles or expires (its nonce settles once), so a
 %% lost answer never refunds twice.
-refund(#{receipt := #{<<"amount">> := Paid, <<"asset">> := Asset, <<"payer">> := Payer, <<"network">> := Net},
+%% a batch-settlement order: paid back from its channel's escrow (cse_channels:refund/3);
+%% what is left of the deposit short of it, as any x402 refund (below)
+refund(#{receipt := #{<<"extra">> := #{<<"chargedAmount">> := Charged, <<"channelState">> := #{<<"channelId">> := Cid}}},
+         qty := Q, unfulfilled := U} = Rf) when Q > 0, not is_map_key(channel_short, Rf) ->
+    Amount = binary_to_integer(Charged) * U div Q,
+    case catch cse_channels:refund(Cid, Amount, maps:get(state, Rf, undefined)) of
+        short -> refund(Rf#{channel_short => true});
+        {'EXIT', Why} -> {retry, {channels, Why}, maps:get(state, Rf, undefined)};
+        Answer -> Answer
+    end;
+refund(#{receipt := #{<<"amount">> := Paid0, <<"asset">> := Asset, <<"payer">> := Payer, <<"network">> := Net} = Rc,
          qty := Q, unfulfilled := U} = Rf) when is_binary(Payer), Q > 0 ->
+    %% a batch-settlement receipt's amount is its deposit (or none): what the order cost is chargedAmount
+    Paid = maps:get(<<"chargedAmount">>, maps:get(<<"extra">>, Rc, #{}), Paid0),
     Amount = binary_to_integer(Paid) * U div Q,
     Req = #{<<"scheme">> => <<"exact">>, <<"network">> => Net, <<"amount">> => integer_to_binary(Amount),
             <<"asset">> => Asset, <<"payTo">> => Payer, <<"maxTimeoutSeconds">> => cfg(max_timeout_s),
@@ -367,13 +591,15 @@ facilitator(Op, Payload, Req) ->
         _ -> throw({reply, 500, #{error => <<"x402 has no facilitator configured">>}})
     end.
 
+%% through cse_http's pool: a peak's verifies and settles are not queued behind 2 connections
 post(Url, Body) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
-    case httpc:request(post, {binary_to_list(Url), [], "application/json", iolist_to_binary(json:encode(Body))},
-                       [{timeout, 30_000}], [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _, Resp}} -> catch json:decode(Resp);
+    case cse_http:post(Url, [], iolist_to_binary(json:encode(Body)), 30_000) of
+        {ok, 200, _, Resp} -> catch json:decode(Resp);
         Other -> {http_error, Other}
     end.
+
+%% the facilitator, for cse_channels: its answer (a map), or what came instead
+facilitator_call(Op, Payload, Req) -> facilitator(Op, Payload, Req).
 
 facilitator_error({http_error, _}) -> <<"facilitator_unavailable">>;
 facilitator_error(_) -> <<"facilitator_error">>.
@@ -423,7 +649,7 @@ sold(Sku) when is_binary(Sku) ->
 sold(_) -> throw({reply, 400, #{error => <<"an order needs a known sku and a whole qty >= 1">>}}).
 
 item(#{product := P, price := Price} = Prod) ->
-    {ok, #{available := A}} = cse_sales:quote(P, 1),
+    A = cse_sales:available(P),
     #{sku => P, name => maps:get(name, Prod, P), price => units(Price, P), price_atomic => integer_to_binary(Price),
       in_stock => A}.
 
@@ -463,5 +689,6 @@ defaults(Env) ->
                              max_timeout_s => 120, resource_base => <<>>, pay_to => undefined,
                  asset_decimals => 6, currencies => [<<"USDC">>, <<"USD">>], rate_by => peer,
                  refund_signer => undefined, chain_rpc => undefined, chain_block_s => 2, chain_max_range => 199, chain_max_blocks => 50_000,
-                 facilitator => undefined},
+                 facilitator => undefined, schemes => [exact], upto_facilitator_address => undefined,
+                 batch_withdraw_delay_s => 3600, batch_min_deposit => <<"1000000">>},
                Env).

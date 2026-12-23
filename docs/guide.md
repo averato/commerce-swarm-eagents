@@ -34,6 +34,19 @@ a durable store).
 - **`stock_report(Product)`:** the desk's view, `free`, `held`, `sold`, `withdrawn`, for the warehouse to compare with
   its own.
 - **Over HTTP:** `POST /admin/products/<sku>/stock_events` and `GET /admin/products/<sku>/stock`.
+- **The sales feed,** for the books elsewhere: `GET /admin/sales?after=<seq>&limit=<n>` (`cse_sales:sales_feed/2`)
+  answers `{"entries", "next"}`. Poll it with the last `next`; entries come in `seq` order.
+  - **`sale`:** an order paid, as paid: `order`, `product`, `qty`, `price` and `total` (in the product's smallest
+    unit), `currency`, `decimals`, `buyer`, `protocol` (`x402`, `a2a`, `acp`, `ucp`, `mpp`, `direct`), `receipt`
+    (the payment's), `at` (ISO 8601, UTC). A checkout of several lines gives one entry per line.
+  - **`refund`:** a refund paid (by the desk's refunder, or recorded with `POST /admin/refunds/<id>/refunded`): the
+    quantity not delivered (maybe part of the order), with the refund's own receipt. An order paid but not (fully)
+    delivered is a `sale` when paid, then a `refund` when its money goes back.
+  - **Once each:** `seq` strictly increases and is never given twice, also across restarts with a durable store.
+    Delivery is at least once: the reader books each (`order`, `kind`) once.
+  - **Unknown payment outcome:** such an order is in the feed only once reconciled as paid.
+  - **Kept** `feed_ttl_s` (30 days): a reader must not fall further behind. In a cluster, each node's desk has its
+    own feed (the sales whose holds it took).
 - **The sellers' eagent owners:** they may propose `withdraw` as they do `restock`, each after their owner's
   approval.
 
@@ -54,13 +67,32 @@ The desk enforces it for every protocol (`gate/3` at every hold, and before the 
 costs no `/verify`); over x402 a refusal is 403 (`drop_not_open`, `drop_window_open`, `not_selected`,
 `already_claimed`). `GET /drops/<id>` gives its phase and counts, `GET /drops/<id>/entries/<buyer>` a buyer's place.
 
+**An entry fee** (`entry_fee`, in the product's price units, and optionally `refund_losers: true`): free entries let a
+bot enter a thousand addresses for nothing. A signature alone proves nothing either, since signatures cost nothing to
+make. With a fee:
+- **An entry is an x402 payment of the fee**, at `POST /drops/<id>/entries` with `PAYMENT-SIGNATURE`. Without one, the
+  answer is 402 with what the entry costs. The facilitator verifies and settles it, and the entry is the payer it
+  proves, so the fee also shows control of the address. `enter/2` is then refused (`entry_fee_required`).
+- **Nothing is charged** to a buyer already in (200, its status) or outside the window (409).
+- **A settlement that does not answer** gives 502 (`payment_outcome_unknown`): send the same payment again, and it is
+  asked about first (as an order's is), so it never charges twice. Once that payment can no longer settle (past its
+  `validBefore`), a new one goes on and the old one is left to a person (event `drop_fee_unknown`).
+- **`refund_losers`** pays every loser's fee back after the draw through the desk's refunds (`refund_with`,
+  `cse_sales:owe_refund/2`, each refund `drop-fee-<drop>-<buyer>`). A fee paid just as the window closed is paid back
+  the same way (409, with its `PAYMENT-RESPONSE`). A fee is no sale: neither it nor its refund is in the sales feed.
+
+**With a durable store** (`store_dir`), every change (a drop opened, an entry, the draw, a claim) is kept on disk
+before it is answered (`drops.dets`, `drop-entries.dets`), and loaded when `cse_drop` starts. A restart in the middle
+of a drop loses no entry, winner or claim; a draw that fell due while it was down is held when it starts.
+
 **One product from several nodes** (app env `sales_nodes`, the nodes selling together):
 - **Each node's slice:** each node's desk sells the slice of a product its own sellers hold, added with
   `add_product/1` on that node.
 - **Its peers' slices:** an order its slice cannot serve is held by a peer's desk (`reserve/1` there), paid on this
   node, and confirmed or released there. The sale, and a refund if one is owed, are kept where the stock is.
 - **Sold out early:** an order is answered sold out without asking anyone only when this node and every peer that
-  has said so (each gossips its availability every second) have none.
+  has said so (each gossips its availability every second) have none. The fronts ask the same before an order
+  (`cse_sales:available/1`): an x402 402, an A2A task, the catalog's `in_stock`, a commerce quote.
 - **A peer that does not answer a confirm:** the order is kept unsettled, and its check asks the peer again.
 - **Per node:** quotas and prices are each node's own; set a price on every node.
 - **Measured** (two nodes, 3 and 3): six orders at one node, all sold (three from each slice), the seventh sold out;
@@ -200,8 +232,80 @@ checks no signature: the facilitator does.
 | `asset_decimals` | the asset's decimals: a product's price, in its own `decimals`, is scaled to them (12.50 USD at decimals 2 is 12,500,000 USDC units) | 6 |
 | `currencies` | the product currencies the asset pays; a product in another, or more precise than the asset can pay, is not sold over x402 | USDC, and USD at par |
 | `resource_base` | this service's public URL | "" |
+| `schemes` | the x402 schemes offered: `exact`, `upto`, and `batch` (batch-settlement) | `[exact]` |
+| `upto_facilitator_address` | for `upto`: the facilitator's address, which the client's Permit2 witness names as the one that may settle | none |
 
 A release that sells over x402 includes inets and ssl (the desk starts them when it first needs them).
+
+**Batch settlement** (x402's `batch-settlement` scheme, with `schemes => [exact, batch]` and `cse_channels` started
+after `cse_sales`). A buyer that pays many small amounts deposits once into the x402BatchSettlement escrow, then pays
+each order with a voucher: a cumulative ceiling it signs, one price higher than the last. The desk sells on the voucher
+with no transfer, and claims the vouchers in batches.
+- **Per order:** the voucher must be exactly the next one (what the channel was charged plus this order's price), and
+  the facilitator verifies every voucher (`/verify`). A deposit is settled by the facilitator, which moves it into
+  escrow. A voucher resent is the same order, sold once. One that is not the next gets the corrective 402
+  (`invalid_batch_settlement_evm_cumulative_amount_mismatch`), carrying the channel's state for the buyer to resync. A
+  channel's orders go one at a time: another in flight gets 409 `channel_busy`.
+- **The ledger** (`cse_channels`) keeps each channel's charge and latest voucher. With `store_dir` it is synced to
+  `channels.dets` at every change: a voucher not claimed is the only proof of what the buyer owes. A channel whose
+  ledger is lost starts again from the facilitator's `totalClaimed`, never from a buyer's voucher.
+- **Claims:** a channel's vouchers are claimed when its unclaimed charge reaches `claim_above`, when `claim_every_s` has
+  passed, and at once when its buyer has asked to withdraw (as the facilitator last reported it). One claim carries
+  every due channel (at most 100), then a settle sweeps the claimed amount to `pay_to`. Events: `batch_claimed`,
+  `batch_swept`.
+- **The receiver authorizer**, which authorizes claims, is fixed in each channel's config. Either the facilitator
+  (`batch_receiver_authorizer`: its address, and claims carry no signature of ours), or this seller through a
+  typed-data signer (`batch_authorizer_signer`: `cse_signer_typed`'s options), which signs each claim batch (EIP-712
+  `ClaimBatch`); the key stays in the signer. x402.org's facilitator names no authorizer of its own, so with it the
+  seller's signer is needed. Channels are claimed in one batch per authorizer. A channel that neither configured
+  authorizer can authorize raises `batch_unclaimable` (critical).
+- **Refunds** (`refund_with => cse_x402`): an order paid on a channel and not delivered is paid back from the channel's
+  escrow with x402's refund action. What the channel was charged is claimed in the same action, then the amount is
+  refunded from what is left of the deposit, authorized as claims are (the seller's signer signs EIP-712 `Refund`).
+  When what is left does not cover it, the refund is paid as any x402 refund, from the seller's `refund_signer`. A
+  refund whose answer was lost is never sent again blind: its nonce settles once. It is taken as paid once the
+  facilitator reports the channel's nonce past it; until then it is a person's, and no other refund is sent on that
+  channel. Each refund paid shows in the sales feed, as for any order.
+- **Several nodes** (`sales_nodes`): a channel's orders are decided on one node, its owner (the channel id hashed over
+  the nodes), which keeps its ledger, claims it and refunds from it; the other nodes forward its orders there. The
+  owner not answering gives 503 `channel_owner_unavailable`, with Retry-After.
+- **A quiet buyer's withdrawal** (with x402's `chain_rpc`): every `batch_watch_s` the channels that owe unclaimed
+  vouchers are read on the chain (the escrow's `pendingWithdrawals`, at most `batch_watch_max` a round, those read
+  longest ago first). A withdrawal pending makes the channel's claim urgent (event `batch_withdraw_requested`).
+  Without `chain_rpc`, a withdrawal is seen only in the buyer's next order: keep `claim_every_s` well under
+  `batch_withdraw_delay_s` (default 300 s against 3600 s); `cse_channels` warns at start when it is not.
+- **Not done, by decision:** local voucher checks. The design's phase 3 was gated on the facilitator's `/verify`
+  limiting orders per second; measured, it does not (see the benchmarks), so it was dropped. It would shorten each
+  voucher by one facilitator call, if per-order latency ever matters.
+
+| Setting (app env `cse`, `x402`) | What | Default |
+|---|---|---|
+| `batch_receiver_authorizer` | the facilitator's receiver-authorizer address, when it is the authorizer | none |
+| `batch_authorizer_signer` | this seller's typed-data signer, when the seller is the authorizer | none |
+| `batch_withdraw_delay_s` | the least withdraw delay a channel may have | 3600 |
+| `batch_min_deposit` | the least deposit, atomic units | "1000000" |
+| `claim_every_s`, `claim_above` | claim a channel after this long, or past this much unclaimed (atomic units) | 300, 1000000 |
+| `batch_tick_ms` | how often claims are looked at | 5000 |
+| `batch_watch_s`, `batch_watch_max` | with `chain_rpc`: how often owed channels are read on the chain for a withdrawal, and how many a round | 60, 50 |
+
+**Up to a quantity** (x402's `upto` scheme, with `schemes => [exact, upto]`): the buyer signs a ceiling (Permit2: the
+quantity's price, the payee, the facilitator that may settle it), and the desk sells as many as it can hold, at least
+one. The facilitator verifies at the ceiling, then settles for what was held, never more. With 3 left, an order for
+up to 5 buys 3 and pays for 3; sold out, nothing is settled. The 402 offers `upto` next to `exact`, with
+`extra.facilitatorAddress`. Any protocol can do the same through the desk: an order with `up_to => true` is held as far
+as the stock goes, and its reservation's `qty` and `total` are what was held. An `upto` settlement that does not
+answer is resolved by settling it again, since the facilitator settles a Permit2 nonce only once (the chain lookup
+reads EIP-3009's nonces only).
+
+**Outbound HTTP** (`cse_http`: the facilitator, chain nodes, signers, the buyer clients) runs on httpc profiles of its
+own. One httpc profile tops out near 7,000 requests a second however fast the server, and an x402 order is two
+facilitator calls, so calls are spread over several, each caller on one:
+
+| Setting (app env `cse`) | What | Default |
+|---|---|---|
+| `http_profiles` | httpc profiles the calls are spread over | 8 |
+| `http_max_sessions` | connections per host and profile, each kept alive, never pipelined | 256 |
+| `http_keep_alive_timeout_ms` | how long an idle connection is kept | 60000 |
 
 **On the test network:** checked against the public facilitator, `facilitator => {http,
 <<"https://x402.org/facilitator">>}`, on Base Sepolia (`eip155:84532`, x402 v2 `exact`). A buyer here whose signer
@@ -227,6 +331,20 @@ held an unfunded test key bought from a seller here over x402 and over A2A:
 With an unfunded key, step 4 stops at `invalid_exact_evm_insufficient_balance`: the signature is accepted, and
 only the balance is missing (checked).
 
+**A batch-settlement run** (`tools/x402-testnet-batch`): an eSE seller and an eSE buyer in one VM, x402.org's
+facilitator, Base Sepolia. The buyer deposits once, buys `COUNT` (100) times with vouchers, then the seller claims
+them in one claim and sweeps the claimed amount to `PAY_TO`.
+- **The buyer's signer** (`SIGNER_*`, as above) signs the deposit (EIP-3009 `ReceiveWithAuthorization` to the deposit
+  collector) and each voucher (EIP-712 `Voucher` of the `x402 Batch Settlement` domain).
+- **The seller's receiver authorizer** (`AUTH_SIGNER_*`, by default the same signer and account) signs the claim
+  batch (EIP-712 `ClaimBatch`): x402.org's facilitator has no authorizer of its own.
+- **The signer must sign those typed data.** eagent's `eagent-signer` does, on a test network and at the
+  x402BatchSettlement contract only. It signs the deposit as one transfer, within its limits, so `--max-per-payment`
+  must reach `DEPOSIT`; with `--payee`, list the deposit collector. Vouchers and claim batches are signed as well, and
+  a channel refund counts against its limits (eagent's `docs/commerce-testnet.md`, "x402 batch-settlement").
+- `DRY=1 tools/x402-testnet-batch` runs the same against the test stand-ins, with no network and no key
+  (compiled from `test/` by the script).
+
 **The HTTP front:** `cse_x402_httpd` (OTP's inets) or `cse_x402_cowboy` (Cowboy, when it is on the node: TLS and
 HTTP/2 deployments). Both serve x402, A2A, eagent's commerce and the operators' API through `cse_x402_httpd:serve/1`.
 
@@ -241,6 +359,7 @@ none is set):
 | `GET /admin/orders/<id>` | an order's state (`pending`, `held`, `unsettled`, `done` with its result) |
 | `GET /admin/unsettled`; `POST /admin/orders/<id>/reconcile` `{"outcome": "paid", "receipt"}` or `{"outcome": "not_paid"}` | payments whose outcome is unknown, resolved |
 | `GET /admin/refunds`; `POST /admin/refunds/<id>/refunded` `{"receipt"}` | refunds; one paid elsewhere |
+| `GET /admin/sales?after=<seq>&limit=<n>` | the sales feed: sales and paid refunds after `seq`, in order (`limit` 100 by default, at most 1000): `{"entries", "next"}` |
 | `GET /metrics` | Prometheus' text: the desk's counters (`cse_sales_*`), unsettled orders, open refunds, each product's stock, held, sold, revenue, price (`cse_product_*{product=...}`) |
 
 The tokens are the app env `admin_token` (for `/admin`, and `/metrics` too) and `metrics_token` (for `/metrics`
@@ -291,6 +410,50 @@ for `order_ttl_s`. No token is asked for: the payment is the buyer's credential.
 - **x402 over eagent's commerce:** its `commerce_x402` is a facilitator module for `cse_x402` (`x402`'s
   `facilitator => commerce_x402`).
 
+## The test console
+
+`tools/test-console` starts a whole commerce node on stand-ins and a web page to try it from a browser. The stand-ins
+are the test facilitator, a test EIP-3009 signer and a typed-data signer: no network, no key, no money.
+
+```sh
+rebar3 compile && tools/test-console                  # prints http://127.0.0.1:8460/console#token=...
+BIND=0.0.0.0 PORT=8460 tools/test-console             # reachable from the network (the token still needed)
+```
+
+The node sells three sample products, with x402's `exact`, `upto` and batch-settlement on, and has fair drops,
+channels and a buyer's wallets. The page (`cse_console`, `priv/console/index.html`) lets a tester:
+- **add products** and restock them, and see each product's stock: free, held, sold;
+- **buy as a named buyer.** `exact` pays one EIP-3009 payment, with the test signer's mode chosen per purchase:
+  `bad` (refused by the facilitator), `tamper` (caught by the wallet), `lost_once` (an unanswered settlement,
+  reconciled), `lost`, `down`. `batch` pays through the buyer's channel: a deposit, then vouchers. `upto` signs a
+  Permit2 ceiling, and as many as can be held are sold. `A2A` sends the order in an agent's message, its x402 payment
+  in the task. `ACP`, `UCP` and `MPP` (by `evm` or `stripe`) are bought by eagent's own agent-side clients over HTTP,
+  when eagent's commerce is on the node (`COMMERCE_EBIN`, or `~/eagent/_build/test/lib/commerce` by default);
+- **open fair drops and enter them.** With an entry fee, entering is an x402 payment. Then see the draw, the winners'
+  claims and the losers refused;
+- **claim and sweep the channels now,** and simulate a buyer's withdrawal request. The seller's and the buyers'
+  ledgers are shown;
+- **act as the operator,** through the node's own `/admin` API with its admin token: change a price, post the
+  warehouse's stock events (each once by its reference) and read the stock report, look up an order, list the orders
+  whose payment's outcome is unknown and reconcile one, mark a refund paid by hand, read the metrics;
+- **make rare failures on purpose.** "Paid, not delivered": an order is held, its holds expire at the sellers
+  (`cse_sales:expire_holds/1`), then its payment arrives, so a refund is owed and the desk's refunder pays it back.
+  That works for an exact payment, or on a channel, refunded from its escrow. Unknown outcomes come from the signer
+  modes `lost_once` (reconciled by itself) and `lost` (left to the operator);
+- **see the refunds, the sales feed and the desk's counters;**
+- **see every exchange** the node serves while the console is on, whoever sent it: the console's purchases, eagent's
+  clients, an outside agent. They're listed newest first, each with where it came from, and the request and answer
+  with the x402 headers (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`) decoded.
+- **sell from two nodes** (`NODES=2`, needs epmd): a second node is started and sells with this one (`sales_nodes`).
+  Product `shared` has a slice of 3 on each: six orders here sell all six, three of them held and sold at the peer,
+  and the seventh is sold out. The **Nodes** panel shows each node's slices. Every other product is listed on the
+  peer too, with no slice of its own, so a batch-settlement channel the peer owns sells from this node's stock. Each
+  channel row shows its owner node, and a simulated withdrawal is made there. On these stand-ins, which read no chain,
+  it shows at the buyer's next order.
+
+The console is off on any node that does not start it: `/console` then answers 404. Its API (`/console/api/...`)
+needs its token in `x-console-token`. It pays with the signers it is given, so it belongs on a test node only.
+
 ## Buying
 
 What a node buys, for whichever of its entities (or processes) pays: the same protocols as it sells with, from
@@ -306,6 +469,7 @@ the buyer's side. The domain opens a wallet per buyer at start; any process may 
 | `networks` | the CAIP-2 networks it pays on | `[<<"eip155:84532">>]` (a test network) |
 | `assets`, `pay_to` | the tokens it pays with; the payees it pays | any |
 | `approve_above`, `approve` | above this amount, `approve(Buyer, Accepted, Resource)` must answer `ok` (a person, eagent's approvals); without an approver, refused | none |
+| `channels` | pay with x402's batch-settlement when a seller offers it, preferred over exact: `#{deposit, max_deposit, max_withdraw_delay_s}` (below); the signer must be `cse_signer_typed` | none: exact only |
 
 **A payment:**
 1. The rules come first (`cse_wallet:check/3`, a pure function: `over_per_payment`, `over_budget`,
@@ -317,6 +481,27 @@ the buyer's side. The domain opens a wallet per buyer at start; any process may 
    send it again unchanged (`pending`), and the seller answers with its first outcome.
 
 With a durable `store_dir`, the spending is kept (`wallet-spent.dets`). Open the policies again at start.
+
+**Paying through a channel** (batch-settlement, `cse_buyer_channels`): one channel per seller (payee, receiver
+authorizer, token, network) and buyer.
+- **The first payment opens it:** a deposit of at least `deposit` (and the seller's `minDeposit`) into the escrow, with
+  the first voucher. The deposit is an EIP-3009 ReceiveWithAuthorization to the deposit collector, its nonce bound to
+  the channel. Every next payment is a voucher, a cumulative ceiling one price higher, with no transfer. When the
+  deposit is used up, the next payment tops it up.
+- **Limits:** no deposit above `max_deposit`, and no seller whose withdraw delay (how long the deposit stays locked)
+  is above `max_withdraw_delay_s` (default 86400). The budget counts each payment's price, as for exact; the deposit
+  is the buyer's own money in escrow, which a timed withdrawal takes back.
+- **Signing:** the typed-data signer signs the deposit and each voucher; the key stays in it. The channel id (an EIP-712
+  hash of the channel's config, as the contract's `getChannelId` gives it) and the deposit nonce are computed here,
+  with Keccak-256 (`cse_keccak`).
+- **Outcomes:** paid, the channel's charge is the voucher's ceiling. Refused, it stays, and that voucher is forgotten.
+  Unknown, the charge moves to the ceiling: a ceiling the seller may hold is never signed again, because the seller
+  would answer it with the earlier sale.
+- **The seller's corrective 402** (its state of the channel) is adopted when it says less than the buyer's ledger, or
+  when it shows a voucher this buyer signed at that ceiling, and the payment is made once more. A seller can never
+  make the buyer sign for more than it owes.
+- Payments on one channel go one at a time. With `store_dir` the ledger is kept (`buyer-channels.dets`): a channel
+  lost from it is never reused, and the next payment opens a new one.
 
 **Budget shares** (app env `wallet_scope => shares`, with `wallet_nodes`, the nodes sharing budgets): never more
 than the budget, even in a network partition.
@@ -387,6 +572,20 @@ ordering in turn (three runs; the ranges are theirs):
   - 5,000 clients: 30,000-38,000 orders a second;
   - with `max_in_flight` 2,000: what is above it is answered busy at once (p99 1 µs), and only those in flight are
     sold.
+
+**x402 exact against batch-settlement** (`tools/bench_sales.sh batch`; a facilitator over HTTP in the same VM, 8 httpc
+profiles, 16 sellers, load average 16 to 20):
+
+| Buyers, facilitator delay | exact: orders a second, p50 | batch vouchers: orders a second, p50 |
+|---|---|---|
+| 100, 50 ms | 892, 103 ms | 1,612, 51 ms |
+| 1,000, 50 ms | 3,793, 199 ms | 3,281, 222 ms |
+| 1,000, 0 ms | 4,390, 143 ms | 3,604, 213 ms |
+
+A voucher waits on one facilitator call where exact waits on two, so with few buyers it takes half the time. At a
+peak the node is CPU-bound, facilitator or not, and a voucher does a little more work than an exact order (its
+channel's lock and ledger, a larger payload). Checking vouchers locally would shorten each order by the one call that
+is left, not raise what a node sells a second.
 
 **With a durable store** (`store_dir`; the `durable` scenario): every seller command and the desk's held and final
 orders are written to disk. 50,000 orders, load average about 7:

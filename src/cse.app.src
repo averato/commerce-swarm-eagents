@@ -1,6 +1,6 @@
 {application, cse,
  [{description, "commerce-swarm-eagents: commerce as a domain of eSE, the eagent Swarm Engine: sellers and a sales desk at a peak, x402, A2A, the ACP, UCP and MPP shops, and buyers' wallets"},
-  {vsn, "0.1.0"},
+  {vsn, "0.3.0"},
   {registered, []},
   {applications, [kernel, stdlib, crypto, ese]},
   %% a library: the domain's application starts what it sells under its own tree; its

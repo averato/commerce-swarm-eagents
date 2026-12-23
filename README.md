@@ -81,6 +81,7 @@ rebar3 eunit           # the tests (the cluster tests need epmd: epmd -daemon)
 rebar3 xref            # calls to functions that do not exist (eagent's and Cowboy's modules ignored)
 rebar3 dialyzer        # types
 tools/bench_sales.sh   # the sales desk under load; tools/bench_http.sh through HTTP (results in docs/results)
+rebar3 compile && tools/test-console           # a test node with a web console (docs/guide.md, "The test console")
 ```
 
 CI (`.github/workflows/ci.yml`) runs compile, xref, dialyzer and the tests on every push and pull request.

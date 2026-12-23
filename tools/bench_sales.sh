@@ -5,6 +5,9 @@
 #
 #   tools/bench_sales.sh                       throughput, drop, slow_pay
 #   tools/bench_sales.sh throughput drop       some of them
+#   tools/bench_sales.sh facilitator           x402 with a facilitator over HTTP (50 ms): 1 httpc profile, 8
+#   tools/bench_sales.sh batch                 the same, x402 exact against batch-settlement vouchers
+#                                              (served by Cowboy when it is on the path: ERL_LIBS)
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
@@ -37,5 +40,6 @@ with open("docs/results/bench_sales.jsonl", "a") as f:
                   f"ok p50/p99 us={lat.get('p50')}/{lat.get('p99')}  oversold={r['oversold']}"
                   + (f"  sold out after {r['sold_out_after_s']} s, sold-out p99 {r['latency_sold_out_us']['p99']} us"
                      if r['scenario'] == 'drop' else "")
-                  + (f"  busy p99 {(r.get('latency_busy_us') or {}).get('p99')} us" if r['scenario'] == 'slow_pay' else ""))
+                  + (f"  busy p99 {(r.get('latency_busy_us') or {}).get('p99')} us" if r['scenario'] == 'slow_pay' else "")
+                  + (f"  {r['profiles']} httpc profile(s), {r['server']}, {r.get('scheme', 'exact')}" if r['scenario'] == 'facilitator' else ""))
 PY

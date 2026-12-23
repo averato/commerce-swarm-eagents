@@ -33,6 +33,21 @@ slices() ->
         %% each sale kept where its stock was
         {3, 3} = {Sold(N1, <<"kb">>), Sold(N2, <<"kb">>)},
         {ok, {done, {ok, _}}} = erpc:call(N2, cse_sales, order, [<<"o6">>]),
+        %% over x402 too: this node's slice sold, one left at the peer: asked for (402), listed in
+        %% stock, sold from the peer (before, the 402 and the catalog looked at this node's slice
+        %% only and answered sold out)
+        Y = #{product => <<"y">>, price => 1_000_000, stock => 1, sellers => 1, protocols => [x402]},
+        {ok, _} = erpc:call(N1, cse_sales, add_product, [Y]),
+        {ok, _} = erpc:call(N2, cse_sales, add_product, [Y]),
+        {ok, _} = erpc:call(N1, cse_sales, buy, [#{order => <<"y0">>, product => <<"y">>, qty => 1, buyer => <<"y0">>}, #{}]),
+        {ok, #{available := false}} = erpc:call(N1, cse_sales, quote, [<<"y">>, 1]),     %% this node's slice: none
+        ok = erpc:call(N1, application, set_env, [cse, x402, #{pay_to => <<"0x00000000000000000000000000000000000000aa">>}]),
+        X402 = fun(M, Url, Body) -> erpc:call(N1, cse_x402, handle, [#{method => M, path => Url, headers => #{}, body => Body}]) end,
+        {402, #{<<"payment-required">> := _}, _} = X402(<<"POST">>, <<"/orders">>, <<"{\"sku\": \"y\", \"qty\": 1}">>),
+        {200, _, #{in_stock := true}} = X402(<<"GET">>, <<"/catalog/y">>, <<>>),
+        true = erpc:call(N1, cse_sales, available, [<<"y">>]),
+        {ok, #{node := N2}} = erpc:call(N1, cse_sales, reserve, [#{order => <<"y1">>, product => <<"y">>, qty => 1,
+                                                                  buyer => <<"b">>}]),
         %% held at the peer, which then goes away before the confirm: kept, not lost
         {ok, #{node := N2}} = erpc:call(N1, cse_sales, reserve, [#{order => <<"h1">>, product => <<"x">>, qty => 1,
                                                                   buyer => <<"b">>}]),

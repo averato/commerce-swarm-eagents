@@ -1,7 +1,8 @@
 %% cse_test_chain_httpd.erl (test stand-in for an EVM node's JSON-RPC, an inets httpd
 %% module), from ets cse_test_chain: {{used, Nonce}} (lowercase 0x-hex), {{tx, Nonce}, Tx},
 %% {{receipt, Tx}, Logs}. eth_blockNumber, eth_call (authorizationState), eth_getLogs
-%% (by its nonce topic), eth_getTransactionReceipt.
+%% (by its nonce topic), eth_getTransactionReceipt; pendingWithdrawals(channelId) from
+%% {{withdrawal, ChannelId (64 hex digits, no 0x)}, Amount, InitiatedAt}, none (0, 0) otherwise.
 -module(cse_test_chain_httpd).
 -export([do/1]).
 -include_lib("inets/include/httpd.hrl").
@@ -19,6 +20,13 @@ answer(<<"eth_call">>, [#{<<"data">> := <<"0xe94a0102", _From:64/binary, Nonce:6
         true -> <<"0x", (binary:copy(<<"0">>, 63))/binary, "1">>;
         false -> <<"0x", (binary:copy(<<"0">>, 64))/binary>>
     end;
+answer(<<"eth_call">>, [#{<<"data">> := <<"0xb7f06ebe", Cid:64/binary>>}, _]) ->
+    {A, At} = case ets:lookup(cse_test_chain, {withdrawal, Cid}) of
+        [{_, Amount, Initiated}] -> {Amount, Initiated};
+        [] -> {0, 0}
+    end,
+    W = fun(I) -> iolist_to_binary(io_lib:format("~64.16.0b", [I])) end,
+    <<"0x", (W(A))/binary, (W(At))/binary>>;
 answer(<<"eth_getLogs">>, [#{<<"topics">> := [_, _, Nonce]}]) ->
     [#{<<"transactionHash">> => Tx} || {_, Tx} <- ets:lookup(cse_test_chain, {tx, Nonce})];
 answer(<<"eth_getTransactionReceipt">>, [Tx]) ->

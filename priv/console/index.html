@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cse test console</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #ffffff; --text: #1c2430; --muted: #5d6779; --border: #d8dde5;
+    --accent: #1f5fae; --accent-text: #ffffff; --ok: #1d7a46; --err: #b42318; --warn: #8a5a00; --code: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14181f; --surface: #1c222c; --text: #e6e9ef; --muted: #9aa4b5; --border: #2f3846;
+            --accent: #6ea8ff; --accent-text: #0b1220; --ok: #5fd08f; --err: #ff8a80; --warn: #f2c36b; --code: #232a35; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); }
+  header { position: sticky; top: 0; z-index: 2; background: var(--surface); border-bottom: 1px solid var(--border);
+           padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  header h1 { font-size: 16px; margin: 0; }
+  header .grow { flex: 1; }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; grid-template-columns: 1fr; }
+  @media (min-width: 1000px) { main { grid-template-columns: 1fr 1fr; } .wide { grid-column: 1 / -1; } }
+  section { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin: 6px 0; }
+  label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+  input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
+                  border-radius: 6px; padding: 5px 8px; min-width: 0; }
+  input[type=number] { width: 7.5em; } input.short { width: 6em; } input.wide { width: 14em; }
+  button { font: inherit; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text);
+           border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .55; cursor: default; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); } .small { font-size: 12px; }
+  .ok { color: var(--ok); } .err { color: var(--err); } .warn { color: var(--warn); }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 12px; border: 1px solid var(--border); }
+  pre { background: var(--code); border-radius: 6px; padding: 8px 10px; overflow: auto; max-height: 360px; margin: 6px 0;
+        font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  details { border-bottom: 1px solid var(--border); padding: 4px 0; }
+  details > summary { cursor: pointer; list-style: none; display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+  details > summary::-webkit-details-marker { display: none; }
+  .empty { color: var(--muted); font-style: italic; padding: 4px 0; }
+  .hint { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
+  .result { margin-top: 8px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<header>
+  <h1>cse test console</h1>
+  <span id="status" class="small muted" role="status">not connected</span>
+  <span class="grow"></span>
+  <label class="small">Token <input id="token" type="password" class="wide" autocomplete="off"></label>
+  <label class="small" style="flex-direction:row;align-items:center;gap:6px"><input id="auto" type="checkbox" checked> refresh every 3 s</label>
+  <button id="refresh" class="ghost" type="button">Refresh</button>
+</header>
+
+<main>
+  <section>
+    <h2>Products</h2>
+    <p class="hint">Prices in the product's smallest unit (6 decimals: 1000000 = 1 USDC). Stock is split over the sellers.</p>
+    <div class="table-wrap"><table><thead><tr><th>SKU</th><th class="num">Price</th><th class="num">Free</th><th class="num">Held</th><th class="num">Sold</th><th>Protocols</th><th></th></tr></thead>
+      <tbody id="products"></tbody></table></div>
+    <h3>Add a product</h3>
+    <form id="f-product">
+      <label>SKU <input name="sku" class="short" required></label>
+      <label>Name <input name="name"></label>
+      <label>Stock <input name="stock" type="number" min="0" value="100" required></label>
+      <label>Price <input name="price" type="number" min="1" value="1000000" required></label>
+      <label>Sellers <input name="sellers" type="number" min="1" value="2"></label>
+      <button>Add</button>
+    </form>
+    <div class="result" id="r-product"></div>
+  </section>
+
+  <section>
+    <h2>Buy</h2>
+    <p class="hint">As a buyer of this node: its wallet answers the 402. <b>exact</b>: one EIP-3009 payment, its signer's
+      mode chosen here (a refused signature, a lost settlement…). <b>batch</b>: through a channel (a deposit, then
+      vouchers). <b>upto</b>: a Permit2 ceiling for the quantity; as many as can be held are sold. <b>A2A</b>: an
+      agent's message, its x402 payment in the task. <b>ACP, UCP, MPP</b>: eagent's own clients buy over HTTP (when
+      eagent's commerce is on this node; products sold over those protocols).</p>
+    <form id="f-buy">
+      <label>Buyer <input name="buyer" class="short" value="alice" required></label>
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <label>Qty <input name="qty" type="number" min="1" value="1" required></label>
+      <label>Scheme <select name="scheme" id="scheme"><option>exact</option><option>batch</option><option>upto</option>
+        <option value="a2a">A2A</option><option value="acp" class="commerce">ACP</option>
+        <option value="ucp" class="commerce">UCP</option><option value="mpp" class="commerce">MPP</option></select></label>
+      <label>MPP method <select name="method"><option>evm</option><option>stripe</option></select></label>
+      <label>Signer mode <select name="mode"><option>good</option><option>bad</option><option>tamper</option><option>lost_once</option><option>lost</option><option>down</option></select></label>
+      <label>Deposit (batch) <input name="deposit" type="number" min="1" value="100000000"></label>
+      <button>Buy</button>
+    </form>
+    <div class="result" id="r-buy"></div>
+  </section>
+
+  <section id="nodes-section">
+    <h2>Nodes</h2>
+    <p class="hint">The nodes selling together (<span class="mono">sales_nodes</span>). Each sells its own slice of a
+      product; an order beyond this node's slice is held at a peer, paid here, and the sale kept where the stock is. A
+      batch-settlement channel is decided on one node, its owner. (One node: start with <span class="mono">NODES=2</span>.)</p>
+    <div class="table-wrap"><table><thead><tr><th>Node</th><th>Product</th><th class="num">Free</th><th class="num">Held</th><th class="num">Sold</th></tr></thead>
+      <tbody id="nodes"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Fair drops</h2>
+    <p class="hint">A lottery: entries during the window, a draw at its end, then only the winners buy (claim window), then
+      everyone. With an entry fee, entering is an x402 payment.</p>
+    <div class="table-wrap"><table><thead><tr><th>Drop</th><th>Product</th><th>Phase</th><th class="num">Entries</th><th class="num">Winners</th><th class="num">Claimed</th></tr></thead>
+      <tbody id="drops"></tbody></table></div>
+    <h3>Open a drop</h3>
+    <form id="f-drop">
+      <label>Drop <input name="drop" class="short" required></label>
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <label>Opens in (s) <input name="opens_in_s" type="number" min="0" value="0"></label>
+      <label>Window (s) <input name="window_s" type="number" min="1" value="60" required></label>
+      <label>Claim (s) <input name="claim_s" type="number" min="1" value="120" required></label>
+      <label>Per winner <input name="per_winner" type="number" min="1" value="1"></label>
+      <label>Entry fee <input name="entry_fee" type="number" min="0" value="0"></label>
+      <label style="flex-direction:row;align-items:center;gap:6px"><input name="refund_losers" type="checkbox"> refund losers</label>
+      <button>Open</button>
+    </form>
+    <h3>Enter</h3>
+    <form id="f-enter">
+      <label>Drop <select name="drop" id="drop-select" required></select></label>
+      <label>Buyer <input name="buyer" class="short" value="alice" required></label>
+      <button>Enter</button>
+    </form>
+    <div class="result" id="r-drop"></div>
+  </section>
+
+  <section>
+    <h2>Batch-settlement channels</h2>
+    <p class="hint">The seller's ledger (vouchers sold on, not yet claimed) and the buyers' side. Claim now sends one claim per
+      receiver authorizer, then sweeps to the payee. A simulated withdrawal shows at the buyer's next order (this node
+      reads no chain); each channel's orders are decided on its owner node.</p>
+    <form id="f-claim"><button>Claim and sweep now</button></form>
+    <h3>Seller</h3>
+    <div class="table-wrap"><table><thead><tr><th>Node</th><th>Channel</th><th>Payer</th><th class="num">Charged</th><th class="num">Claimed</th><th class="num">Balance</th><th>Withdraw</th><th></th></tr></thead>
+      <tbody id="seller-channels"></tbody></table></div>
+    <h3>Buyers</h3>
+    <div class="table-wrap"><table><thead><tr><th>Buyer</th><th>Channel</th><th class="num">Charged</th><th class="num">Deposited</th></tr></thead>
+      <tbody id="buyer-channels"></tbody></table></div>
+    <div class="result" id="r-claim"></div>
+  </section>
+
+  <section>
+    <h2>Operator</h2>
+    <p class="hint">What an operator or an ERP does, through this node's own <span class="mono">/admin</span> API with its
+      admin token (each call is in the exchanges below).</p>
+    <h3>Price</h3>
+    <form class="admin" data-method="POST" data-path="/admin/products/{sku}/price">
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <label>New price <input name="price" type="number" min="1" required></label>
+      <button>Set</button>
+    </form>
+    <h3>Warehouse stock event</h3>
+    <form class="admin" data-method="POST" data-path="/admin/products/{sku}/stock_events">
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <label>Kind <select name="kind"><option>received</option><option>shrink</option></select></label>
+      <label>Qty <input name="qty" type="number" min="1" value="5" required></label>
+      <label>Ref (once each) <input name="ref" class="short" required></label>
+      <button>Post</button>
+    </form>
+    <h3>Look up</h3>
+    <form class="admin" data-method="GET" data-path="/admin/products/{sku}/stock">
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <button>Stock report</button>
+    </form>
+    <form class="admin" data-method="GET" data-path="/admin/orders/{id}">
+      <label>Order <input name="id" class="wide" required></label>
+      <button>Order</button>
+    </form>
+    <form class="admin" data-method="GET" data-path="/admin/unsettled"><button>Unknown outcomes</button></form>
+    <form class="admin" data-method="GET" data-path="/admin/refunds"><button class="ghost">Refunds</button></form>
+    <form class="admin" data-method="GET" data-path="/metrics"><button class="ghost">Metrics</button></form>
+    <h3>Reconcile an order whose payment's outcome is unknown</h3>
+    <form class="admin" data-method="POST" data-path="/admin/orders/{id}/reconcile">
+      <label>Order <input name="id" class="wide" required></label>
+      <label>Outcome <select name="outcome"><option>paid</option><option>not_paid</option></select></label>
+      <button>Reconcile</button>
+    </form>
+    <h3>A refund paid outside the desk</h3>
+    <form class="admin" data-method="POST" data-path="/admin/refunds/{id}/refunded">
+      <label>Order <input name="id" class="wide" required></label>
+      <button>Mark refunded</button>
+    </form>
+    <div class="result" id="r-admin"></div>
+  </section>
+
+  <section>
+    <h2>Failures on purpose</h2>
+    <p class="hint">Rare paths, on demand. <b>Paid, not delivered:</b> an order is held, its holds expire at the sellers,
+      then its payment arrives: a refund is owed, and the desk's refunder pays it back (from the channel's escrow for a
+      channel payment). <b>Unknown outcome:</b> buy with the signer mode <span class="mono">lost_once</span> (reconciled by
+      itself) or <span class="mono">lost</span> (left to the operator: reconcile it above).</p>
+    <form id="f-undelivered">
+      <label>Buyer <input name="buyer" class="short" value="erin" required></label>
+      <label>Product <select name="sku" class="sku-select" required></select></label>
+      <label>Qty <input name="qty" type="number" min="1" value="1" required></label>
+      <label>Paid by <select name="via"><option value="exact">an exact payment</option><option value="channel">a channel</option></select></label>
+      <label>Channel <select name="channel" id="channel-select"></select></label>
+      <button>Paid, not delivered</button>
+    </form>
+    <div class="result" id="r-undelivered"></div>
+  </section>
+
+  <section>
+    <h2>Refunds</h2>
+    <div class="table-wrap"><table><thead><tr><th>Order</th><th>Product</th><th>Status</th><th class="num">Qty</th><th>Why</th></tr></thead>
+      <tbody id="refunds"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Sales feed <span class="small muted">(GET /admin/sales, newest first)</span></h2>
+    <div class="table-wrap"><table><thead><tr><th class="num">Seq</th><th>Kind</th><th>Order</th><th>Product</th><th class="num">Qty</th><th class="num">Total</th><th>Protocol</th><th>Buyer</th></tr></thead>
+      <tbody id="feed"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Desk counters</h2>
+    <div id="stats"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Exchanges <span class="small muted">(every request to this node from the console, newest first; x402 headers decoded)</span></h2>
+    <form id="f-log"><button class="ghost">Clear</button></form>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const short = (s, n = 10) => { s = String(s ?? ""); return s.length > n + 4 ? s.slice(0, n) + "…" : s; };
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+
+// the token: from the address (#token=...), kept in this browser
+const fromHash = new URLSearchParams(location.hash.slice(1)).get("token");
+if (fromHash) { store.set("cse-console-token", fromHash); history.replaceState(null, "", location.pathname); }
+$("#token").value = store.get("cse-console-token") ?? "";
+$("#token").addEventListener("change", (e) => { store.set("cse-console-token", e.target.value); refresh(); });
+
+async function api(method, path, body) {
+  const r = await fetch("/console/api" + path, {
+    method, headers: { "x-console-token": $("#token").value, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await r.json(); } catch {}
+  return { status: r.status, data };
+}
+
+function show(target, res) {
+  const ok = res.status < 300 && !(res.data && res.data.outcome && res.data.outcome.error);
+  const o = res.data && res.data.outcome;
+  let line = `HTTP ${res.status}`;
+  if (o) line = o.error ? `error: ${JSON.stringify(o.error)}` : o.busy_ms ? `busy, retry in ${o.busy_ms} ms`
+                         : `seller answered ${o.status}${o.paid ? " · paid" : ""}`;
+  else if (res.data && res.data.status) line = `seller answered ${res.data.status}`;
+  else if (res.data && res.data.error) line = `error: ${JSON.stringify(res.data.error)}`;
+  $(target).innerHTML = `<p class="${ok ? "ok" : "err"}" role="status">${esc(line)}</p><pre>${esc(JSON.stringify(res.data, null, 2))}</pre>`;
+  refresh();
+}
+
+function formData(form) {
+  const out = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === "checkbox") out[el.name] = el.checked;
+    else if (el.type === "number") { if (el.value !== "") out[el.name] = Number(el.value); }
+    else if (el.value !== "") out[el.name] = el.value;
+  }
+  return out;
+}
+
+function onSubmit(id, fn) {
+  $(id).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector("button");
+    btn.disabled = true;
+    try { await fn(formData(e.target)); } finally { btn.disabled = false; }
+  });
+}
+
+onSubmit("#f-product", async (d) => show("#r-product", await api("POST", "/products", d)));
+onSubmit("#f-buy", async (d) => {
+  if (d.scheme !== "exact" && d.scheme !== "a2a") delete d.mode;
+  if (d.scheme !== "mpp") delete d.method;
+  if (d.scheme !== "batch") delete d.deposit;
+  show("#r-buy", await api("POST", "/buy", d));
+});
+onSubmit("#f-drop", async (d) => show("#r-drop", await api("POST", "/drops", d)));
+onSubmit("#f-enter", async (d) => show("#r-drop", await api("POST", `/drops/${encodeURIComponent(d.drop)}/enter`, { buyer: d.buyer })));
+onSubmit("#f-claim", async () => show("#r-claim", await api("POST", "/claims")));
+onSubmit("#f-log", async () => { await api("POST", "/log/clear"); refresh(); });
+onSubmit("#f-undelivered", async (d) => {
+  if (d.via !== "channel") delete d.channel;
+  show("#r-undelivered", await api("POST", "/simulate/undelivered", d));
+});
+// the operator's forms: their fields fill the path's {placeholders}; the rest is the body
+for (const f of document.querySelectorAll("form.admin")) {
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = f.querySelector("button"); btn.disabled = true;
+    try {
+      const d = formData(f);
+      const path = f.dataset.path.replace(/\{(\w+)\}/g, (_, k) => { const v = d[k]; delete d[k]; return encodeURIComponent(v ?? ""); });
+      if (path.endsWith("/refunded")) d.receipt = { note: "refunded by hand, from the test console" };
+      const body = f.dataset.method === "POST" ? d : undefined;
+      show("#r-admin", await api("POST", "/admin", { method: f.dataset.method, path, body }));
+    } finally { btn.disabled = false; }
+  });
+}
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-restock]");
+  if (b) {
+    const q = prompt(`Restock ${b.dataset.restock} with how many?`, "10");
+    if (q && Number(q) > 0) show("#r-product", await api("POST", `/products/${encodeURIComponent(b.dataset.restock)}/restock`, { qty: Number(q) }));
+  }
+  const w = e.target.closest("button[data-withdraw]");
+  if (w) show("#r-claim", await api("POST", `/channels/${encodeURIComponent(w.dataset.withdraw)}/withdraw`));
+});
+
+function rows(target, items, render, cols) {
+  $(target).innerHTML = items.length ? items.map(render).join("")
+    : `<tr><td colspan="${cols}" class="empty">none yet</td></tr>`;
+}
+
+function fillSelect(sel, values) {
+  for (const s of document.querySelectorAll(sel)) {
+    const cur = s.value;
+    s.innerHTML = values.map((v) => `<option>${esc(v)}</option>`).join("");
+    if (values.includes(cur)) s.value = cur;
+  }
+}
+
+let busy = false;
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await api("GET", "/state");
+    if (r.status === 401) { $("#status").textContent = "the token is needed (see the node's start message)"; $("#status").className = "small err"; return; }
+    if (r.status !== 200) { $("#status").textContent = `node answered ${r.status}`; $("#status").className = "small err"; return; }
+    const s = r.data;
+    $("#status").textContent = `connected · ${new Date().toLocaleTimeString()}`; $("#status").className = "small ok";
+
+    rows("#products", s.products, (p) => `<tr><td class="mono">${esc(p.product)}</td><td class="num">${esc(p.price)}</td>
+      <td class="num">${esc(p.stock ?? p.free ?? "")}</td><td class="num">${esc(p.held ?? "")}</td><td class="num">${esc(p.sold ?? "")}</td>
+      <td>${esc((p.protocols || []).join(", "))}</td><td><button class="ghost" type="button" data-restock="${esc(p.product)}">Restock</button></td></tr>`, 7);
+    fillSelect(".sku-select", s.products.map((p) => p.product));
+
+    rows("#drops", s.drops, (d) => `<tr><td class="mono">${esc(d.drop)}</td><td class="mono">${esc(d.product)}</td>
+      <td><span class="badge">${esc(d.phase)}</span></td><td class="num">${esc(d.entries)}</td>
+      <td class="num">${esc(d.winners ?? "—")}</td><td class="num">${esc(d.claimed)}</td></tr>`, 6);
+    fillSelect("#drop-select", s.drops.map((d) => d.drop));
+    fillSelect("#channel-select", s.seller_channels.filter((c) => c.node === (s.nodes.find((n) => n.here) || {}).node).map((c) => c.id));
+    const nodeRows = s.nodes.flatMap((n) => n.reachable
+      ? n.products.map((p) => ({ n, p }))
+      : [{ n, p: null }]);
+    rows("#nodes", nodeRows, ({ n, p }) => p
+      ? `<tr><td class="mono small">${esc(n.node)}${n.here ? " (this node)" : ""}</td><td class="mono">${esc(p.product)}</td>
+         <td class="num">${esc(p.stock)}</td><td class="num">${esc(p.held)}</td><td class="num">${esc(p.sold)}</td></tr>`
+      : `<tr><td class="mono small">${esc(n.node)}</td><td colspan="4" class="err">does not answer</td></tr>`, 5);
+    for (const o of document.querySelectorAll("#scheme option.commerce")) {
+      o.disabled = !s.commerce;
+      o.textContent = o.value.toUpperCase() + (s.commerce ? "" : " (not on this node)");
+    }
+
+    rows("#seller-channels", s.seller_channels, (c) => `<tr><td class="mono small">${esc(c.node)}</td><td class="mono" title="${esc(c.id)}">${esc(short(c.id))}</td>
+      <td class="mono" title="${esc(c.payer)}">${esc(short(c.payer))}</td><td class="num">${esc(c.charged)}</td>
+      <td class="num">${esc(c.claimed)}</td><td class="num">${esc(c.balance ?? "")}</td>
+      <td>${c.withdraw_requested_at ? '<span class="warn">requested</span>' : "—"}</td>
+      <td><button class="ghost" type="button" data-withdraw="${esc(c.id)}" title="the stand-in buyer asks to withdraw">Simulate withdraw</button></td></tr>`, 8);
+    rows("#buyer-channels", s.buyer_channels, (c) => `<tr><td>${esc(c.buyer)}</td><td class="mono" title="${esc(c.id)}">${esc(short(c.id))}</td>
+      <td class="num">${esc(c.charged)}</td><td class="num">${esc(c.balance)}</td></tr>`, 4);
+
+    rows("#refunds", s.refunds, (f) => `<tr><td class="mono" title="${esc(f.order)}">${esc(short(f.order, 14))}</td><td class="mono">${esc(f.product)}</td>
+      <td>${esc(f.status)}</td><td class="num">${esc(f.unfulfilled ?? f.qty)}</td><td class="small">${esc(f.why ?? "")}</td></tr>`, 5);
+    rows("#feed", s.feed, (x) => `<tr><td class="num">${esc(x.seq)}</td><td>${esc(x.kind)}</td>
+      <td class="mono" title="${esc(x.order)}">${esc(short(x.order, 14))}</td><td class="mono">${esc(x.product)}</td>
+      <td class="num">${esc(x.qty)}</td><td class="num">${esc(x.total)}</td><td>${esc(x.protocol)}</td>
+      <td class="mono" title="${esc(x.buyer)}">${esc(short(x.buyer))}</td></tr>`, 8);
+
+    const st = s.stats || {};
+    $("#stats").innerHTML = `<div class="table-wrap"><table><tbody>${Object.keys(st).sort().map((k) =>
+      `<tr><th>${esc(k)}</th><td class="num">${esc(st[k])}</td></tr>`).join("")}</tbody></table></div>`;
+
+    // what the tester opened stays open across refreshes
+    const opened = new Set([...document.querySelectorAll("#log details[open]")].map((d) => d.dataset.seq));
+    $("#log").innerHTML = s.log.length ? s.log.map((e) => `<details data-seq="${esc(e.seq)}"${opened.has(String(e.seq)) ? " open" : ""}><summary>
+        <span class="mono small muted">#${esc(e.seq)}</span><b>${esc(e.method)} ${esc(e.path)}</b>
+        <span class="${e.status < 300 ? "ok" : e.status === 402 ? "warn" : "err"}">${esc(e.status)}</span>
+        <span class="small muted">${esc(e.at)}${e.peer ? " · from " + esc(e.peer) : ""}</span></summary>
+        <h3>Request</h3><pre>${esc(JSON.stringify(e.request, null, 2))}</pre>
+        <h3>Response</h3><pre>${esc(JSON.stringify(e.response, null, 2))}</pre></details>`).join("")
+      : '<p class="empty">no exchange yet: buy something, or enter a drop</p>';
+  } catch (err) {
+    $("#status").textContent = "the node does not answer"; $("#status").className = "small err";
+  } finally { busy = false; }
+}
+
+$("#refresh").addEventListener("click", refresh);
+setInterval(() => { if ($("#auto").checked && !document.hidden) refresh(); }, 3000);
+refresh();
+</script>
+</body>
+</html>

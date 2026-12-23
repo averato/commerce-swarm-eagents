@@ -11,7 +11,7 @@
 -module(cse_signer_typed).
 -behaviour(cse_signer).
 
--export([address/1, sign/3, typed_data/2]).
+-export([address/1, sign/3, sign_typed/2, typed_data/2]).
 
 address(#{address := A}) -> A.
 
@@ -35,6 +35,15 @@ sign(#{<<"network">> := <<"eip155:", Chain/binary>>, <<"scheme">> := <<"exact">>
 sign(Accepted, _Resource, _Opts) ->
     {error, {unsupported, maps:with([<<"scheme">>, <<"network">>], Accepted)}}.
 
+%% Any EIP-712 typed data (eth_signTypedData_v4's JSON) signed by the signer's account: a
+%% batch-settlement claim's authorization (cse_channels). -> {ok, Signature} | {error, Why}
+sign_typed(#{url := Url, address := From} = Opts, TypedData) ->
+    case post(Url, Opts, #{<<"account">> => From, <<"typed_data">> => TypedData}) of
+        {ok, #{<<"signature">> := <<"0x", _/binary>> = Sig}} -> {ok, Sig};
+        {ok, Other} -> {error, {signer_refused, maps:get(<<"error">>, Other, Other)}};
+        {error, _} = E -> E
+    end.
+
 %% eth_signTypedData_v4's JSON for an EIP-3009 transfer (USDC's TransferWithAuthorization)
 typed_data(Domain, Auth) ->
     F = fun(N, T) -> #{<<"name">> => N, <<"type">> => T} end,
@@ -49,17 +58,15 @@ typed_data(Domain, Auth) ->
       <<"message">> => Auth}.
 
 post(Url, Opts, Body) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
     Headers = [{"authorization", "Bearer " ++ binary_to_list(T)} || T <- [maps:get(token, Opts, undefined)], is_binary(T)],
-    case httpc:request(post, {binary_to_list(iolist_to_binary([Url, "/typed_data"])), Headers, "application/json",
-                              iolist_to_binary(json:encode(Body))},
-                       [{timeout, maps:get(timeout_ms, Opts, 10_000)}], [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _, Resp}} ->
+    case cse_http:post(iolist_to_binary([Url, "/typed_data"]), Headers, iolist_to_binary(json:encode(Body)),
+                       maps:get(timeout_ms, Opts, 10_000)) of
+        {ok, 200, _, Resp} ->
             case catch json:decode(Resp) of
                 #{} = M -> {ok, M};
                 _ -> {error, signer_answer_not_json}
             end;
-        {ok, {{_, _, _}, _, Resp}} ->
+        {ok, _, _, Resp} ->
             case catch json:decode(Resp) of
                 #{} = M -> {ok, M};
                 _ -> {error, {signer_refused, Resp}}

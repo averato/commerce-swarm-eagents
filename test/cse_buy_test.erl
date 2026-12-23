@@ -332,3 +332,19 @@ typed_data_signer_test() ->
         inets:stop(httpd, H),
         ets:delete(cse_test_typed)
     end.
+
+%% Keccak-256 (cse_keccak) and a batch-settlement channel's id (cse_buyer_channels): known
+%% vectors, and a channel id the x402BatchSettlement contract's getChannelId gave on Base Sepolia
+%% for this very config.
+keccak_and_channel_id_test() ->
+    <<16#c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470:256>> = cse_keccak:hash(<<>>),
+    <<16#e94a0102:32, _/binary>> = cse_keccak:hash("authorizationState(address,bytes32)"),
+    <<16#b7f06ebe:32, _/binary>> = cse_keccak:hash("pendingWithdrawals(bytes32)"),
+    Cfg = #{<<"payer">> => <<"0x857b06519E91e3A54538791bDbb0E22373e36b66">>,
+            <<"payerAuthorizer">> => <<"0x857b06519E91e3A54538791bDbb0E22373e36b66">>,
+            <<"receiver">> => <<"0x209693Bc6afc0C5328bA36FaF03C514EF312287C">>,
+            <<"receiverAuthorizer">> => <<"0xd407e409E34E0b9afb99EcCeb609bDbcD5e7f1bf">>,
+            <<"token">> => <<"0x036CbD53842c5426634e7929541eC2318f3dCF7e">>, <<"withdrawDelay">> => 3600,
+            <<"salt">> => <<"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef">>},
+    <<"0x5338091871c8815568370f210943cb589688c44a2562513733134debebfe0471">> =
+        cse_buyer_channels:channel_id(Cfg, 84532, <<"0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003">>).

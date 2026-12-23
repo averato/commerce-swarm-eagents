@@ -125,11 +125,4 @@ first(_) -> null.
 id() -> binary:encode_hex(crypto:strong_rand_bytes(8), lowercase).
 
 http(Url, Headers, Body) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
-    Hs = [{binary_to_list(K), binary_to_list(V)} || K := V <- maps:remove(<<"content-type">>, Headers)],
-    case httpc:request(post, {binary_to_list(Url), Hs, "application/json", Body}, [{timeout, 60_000}],
-                       [{body_format, binary}]) of
-        {ok, {{_, S, _}, RH, RB}} ->
-            {ok, S, maps:from_list([{list_to_binary(string:lowercase(K)), list_to_binary(V)} || {K, V} <- RH]), RB};
-        {error, Why} -> {error, Why}
-    end.
+    cse_http:post(Url, [{K, V} || K := V <- maps:remove(<<"content-type">>, Headers)], Body, 60_000).

@@ -1,0 +1,136 @@
+#!/usr/bin/env escript
+%% -*- erlang -*-
+%% A test node with its console (cse_console): the sales desk, fair drops, batch-settlement
+%% channels and a buyer's wallets, paying and verified by stand-ins (cse_test_facilitator,
+%% a test signer, a typed-data signer): no network, no key, no money. Open the address it
+%% prints in a browser.
+%%
+%%   rebar3 compile && tools/test-console
+%%
+%% PORT (8460), BIND (127.0.0.1; 0.0.0.0 to open it to the network: the console still needs
+%% its token, printed here), TOKEN (a new random one by default), COMMERCE_EBIN (eagent's
+%% commerce, built with its tests: ACP, UCP and MPP then served and bought by its clients;
+%% default ~/eagent/_build/test/lib/commerce when it is there), NODES (1; 2: a second node,
+%% started here, sells with this one: a shared product's slices on both, orders beyond this
+%% node's slice held there, a channel decided on its owner node; needs epmd). Ctrl-C twice
+%% to stop.
+main(_) ->
+    Root = filename:dirname(filename:dirname(filename:absname(escript:script_name()))),
+    [true = code:add_patha(filename:join([Root, "_build", "default", "lib"] ++ P)) || P <- [["ese", "ebin"], ["cse", "ebin"]]],
+    code:ensure_loaded(cse_sales) =:= {module, cse_sales} orelse fail("the build is needed first: rebar3 compile"),
+    %% the stand-ins, compiled from test/ here (rebar3 builds test/ only for its tests)
+    StandIns = [begin
+                    {ok, M, Bin} = compile:file(filename:join([Root, "test", F]), [binary, report]),
+                    {module, M} = code:load_binary(M, F, Bin),
+                    {M, F, Bin}
+                end || F <- ["cse_test_facilitator.erl", "cse_test_signer.erl", "cse_test_typed_httpd.erl",
+                             "cse_test_peer_node.erl"]],
+    Port = list_to_integer(os:getenv("PORT", "8460")),
+    CommerceDir = os:getenv("COMMERCE_EBIN", filename:join(os:getenv("HOME"), "eagent/_build/test/lib/commerce")),
+    Commerce = filelib:is_dir(filename:join(CommerceDir, "ebin")) andalso filelib:is_dir(filename:join(CommerceDir, "test"))
+               andalso begin
+                   [code:add_pathz(filename:join(CommerceDir, D)) || D <- ["ebin", "test"]],
+                   code:ensure_loaded(commerce_test_signer) =:= {module, commerce_test_signer}
+               end,
+    {ok, Bind} = inet:parse_address(os:getenv("BIND", "127.0.0.1")),
+    Token = case os:getenv("TOKEN") of
+        false -> binary:encode_hex(crypto:strong_rand_bytes(16), lowercase);
+        T -> list_to_binary(T)
+    end,
+    PayTo = <<"0x00000000000000000000000000000000000000aa">>,
+    %% the stand-ins' tables, kept by this process
+    ets:new(cse_test_x402, [named_table, public]),
+    ets:new(cse_test_typed, [named_table, public]),
+    {ok, _} = application:ensure_all_started(inets),
+    Dir = filename:basedir(user_cache, "cse-test-console"),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    {ok, Signer} = inets:start(httpd, [{port, 0}, {bind_address, {127, 0, 0, 1}}, {server_name, "signer"},
+                                       {server_root, Dir}, {document_root, Dir}, {modules, [cse_test_typed_httpd]}]),
+    [{port, SignerPort}] = httpd:info(Signer, [port]),
+    application:load(ese),
+    [application:set_env(ese, K, V) || {K, V} <- [{entity, cse_sales_entity}, {safety_rules, cse_sales_rules},
+                                                   {metrics, false}]],
+    %% the operator's API (cse_admin), which the console calls as an operator would
+    ok = application:set_env(cse, admin_token, binary:encode_hex(crypto:strong_rand_bytes(16), lowercase)),
+    X402 = #{pay_to => PayTo, facilitator => cse_test_facilitator,
+                                          resource_base => list_to_binary("http://localhost:" ++ integer_to_list(Port)),
+                                          schemes => [exact, upto, batch],
+                                          upto_facilitator_address => <<"0x00000000000000000000000000000000000000fa">>,
+                                          batch_receiver_authorizer => <<"0x00000000000000000000000000000000000000f1">>,
+                                          batch_min_deposit => <<"1">>, batch_tick_ms => 5000,
+                                          refund_signer => {cse_test_signer, #{address => PayTo}}},
+    ok = application:set_env(cse, x402, X402),
+    %% a second node (NODES=2), selling with this one: every product listed there too (a channel's
+    %% orders may be decided there, its owner), with a slice of its own only of "shared"
+    Products = [
+        #{product => <<"kb">>, name => <<"Keyboard">>, stock => 100, price => 25_000_000, sellers => 4, protocols => [x402]},
+        #{product => <<"mug">>, name => <<"Mug">>, stock => 20, price => 5_000_000, sellers => 2, protocols => [x402]},
+        #{product => <<"sneaker">>, name => <<"Limited sneaker">>, stock => 5, price => 50_000_000, sellers => 1,
+          protocols => [x402]}],
+    Shared = fun(Slice) -> #{product => <<"shared">>, name => <<"Shared stock (a slice on each node)">>, stock => Slice,
+                             price => 10_000_000, sellers => 1, protocols => [x402]} end,
+    Peers = case os:getenv("NODES", "1") of
+        "2" ->
+            {ok, _} = net_kernel:start(list_to_atom("cse_console_" ++ os:getpid()), #{name_domain => shortnames}),
+            Paths = lists:append([["-pa", filename:join([Root, "_build", "default", "lib"] ++ P)]
+                                  || P <- [["ese", "ebin"], ["cse", "ebin"]]]),
+            {ok, _, Peer} = peer:start_link(#{name => peer:random_name(), args => Paths}),
+            [{module, M} = erpc:call(Peer, code, load_binary, [M, F, Bin]) || {M, F, Bin} <- StandIns],
+            Nodes = [node(), Peer],
+            ok = application:set_env(cse, sales_nodes, Nodes),
+            {ok, _} = erpc:call(Peer, cse_test_peer_node, start, [#{x402 => X402, nodes => Nodes, products => [Shared(3) | [P#{stock => 0} || P <- Products]]}],
+                                120_000),
+            [Peer];
+        _ -> []
+    end,
+    {ok, _} = ese_sup:start_link(),
+    {ok, _} = cse_sales:start_link(#{buyer_rate_per_s => 1000}),
+    Cfg = persistent_term:get({cse_sales, cfg}),
+    persistent_term:put({cse_sales, cfg}, Cfg#{refund_with => cse_x402, reconcile_every_s => 5}),
+    {ok, _} = cse_drop:start_link(),
+    {ok, _} = cse_channels:start_link(),
+    {ok, _} = cse_wallet:start_link(),
+    SelfUrl = list_to_binary("http://127.0.0.1:" ++ integer_to_list(Port)),
+    _ = Commerce andalso begin
+        ok = application:set_env(cse, commerce, #{acp => #{merchant => #{id => <<"merchant_1">>}},
+                                                  ucp => #{merchant => #{<<"id">> => <<"merchant_1">>}, endpoint => SelfUrl},
+                                                  mpp => #{secret => crypto:strong_rand_bytes(16), realm => <<"cse.test">>,
+                                                           methods => [<<"evm">>, <<"stripe">>], pay_to => PayTo,
+                                                           network_id => <<"merchant_1">>}}),
+        [{ok, _} = cse_sales:add_product(P) || P <- [
+            #{product => <<"bearing">>, name => <<"Bearing 6204">>, stock => 50, price => 4_000, currency => <<"USD">>,
+              decimals => 2, sellers => 2, protocols => [acp, ucp]},
+            #{product => <<"seal">>, name => <<"Seal kit">>, stock => 30, price => 1_500, currency => <<"USD">>,
+              decimals => 2, sellers => 2, protocols => [mpp]}]]
+    end,
+    [{ok, _} = cse_sales:add_product(P) || P <- Products ++ [Shared(3) || Peers =/= []]],
+    Console = #{token => Token, exact_signer => {cse_test_signer, #{}},
+                typed_signer => #{url => list_to_binary("http://127.0.0.1:" ++ integer_to_list(SignerPort)), token => <<"t">>},
+                withdraw => {cse_test_facilitator, bs_withdraw}, self_url => SelfUrl},
+    ok = cse_console:start(case Commerce of
+        true -> Console#{commerce => #{signer => commerce_test_signer}};
+        false -> Console
+    end),
+    {ok, _} = cse_x402_httpd:start(#{port => Port, ip => Bind}),
+    Host = case Bind of
+        {0, 0, 0, 0} -> host_address();
+        _ -> inet:ntoa(Bind)
+    end,
+    io:format("~ncse test console: http://~s:~b/console#token=~s~n"
+              "  stand-ins only (no network, no key, no money); x402 itself at http://~s:~b/catalog~n",
+              [Host, Port, Token, Host, Port]),
+    _ = Peers =/= [] andalso io:format("  a second node selling with this one: ~s (\"shared\": 3 here, 3 there; the rest here only)~n", Peers),
+    io:format("  ACP, UCP and MPP: ~s~n", [case Commerce of
+        true -> "served (eagent's commerce from " ++ CommerceDir ++ ")";
+        false -> "not served (no eagent commerce: COMMERCE_EBIN)"
+    end]),
+    receive after infinity -> ok end.
+
+host_address() ->
+    {ok, Ifs} = inet:getifaddrs(),
+    case [inet:ntoa(A) || {_, Opts} <- Ifs, {addr, {X, _, _, _} = A} <- Opts, X =/= 127] of
+        [A | _] -> A;
+        [] -> "127.0.0.1"
+    end.
+
+fail(Why) -> io:format(standard_error, "~s~n", [Why]), halt(2).

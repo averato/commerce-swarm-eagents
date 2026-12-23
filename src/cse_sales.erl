@@ -58,11 +58,12 @@
 -module(cse_sales).
 -behaviour(gen_server).
 
--export([start_link/0, start_link/1, add_product/1, product/1, products/0, quote/2, set_price/2, restock/2]).
--export([remote_outcome/3]).
+-export([start_link/0, start_link/1, add_product/1, product/1, products/0, quote/2, available/1, set_price/2, restock/2]).
+-export([remote_outcome/3, expire_holds/1]).
 -export([stock_event/2, stock_report/1]).
+-export([sales_feed/2]).
 -export([buy/2, buy_lines/2, reserve/1, confirm/2, release/1, order/1, stats/0, seller_report/2, unsettled/0,
-         reconcile/2, refunds/0, refunded/2]).
+         reconcile/2, refunds/0, refunded/2, owe_refund/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(PRODUCTS, cse_sales_products).   %% {Product, #{sellers (tuple), mgr, price, ...}}
@@ -82,6 +83,9 @@
 -define(STOCK_EVENTS_KEPT, cse_sales_stock_events_kept).
 -define(REFUNDS, cse_sales_refunds).    %% {Order, Refund}: ets, and dets when durable
 -define(REFUNDS_KEPT, cse_sales_refunds_kept).
+-define(FEED, cse_sales_feed).          %% {Seq, Entry}: the sales and refunds, in order (sales_feed/2)
+-define(FEED_SEQ, cse_sales_feed_seq).  %% {seq, Last}: the last seq given, never given again
+-define(FEED_KEPT, cse_sales_feed_kept).
 -define(S, 1_000_000_000).
 
 %% -- products ---------------------------------------------------------------------
@@ -152,7 +156,8 @@ restock(P, Qty) when is_integer(Qty), Qty > 0 ->
 %% Order: #{order (its id), product, qty, buyer, and price (the price the buyer
 %% was quoted; default the current one), rate_key (whom the per-buyer rate counts;
 %% default the buyer: a protocol whose buyer is not yet verified at admission gives
-%% its peer)}. Steps: #{check => fun() -> ok |
+%% its peer), up_to (true: as many as can be held, at least one, the reservation's qty
+%% and total what was held; for a payment of up to a ceiling, x402's upto)}. Steps: #{check => fun() -> ok |
 %% {error, Why}, pay => fun(Reservation) -> {ok, Receipt} | {error, Why} | {unknown, Why}}:
 %% {unknown, Why} for a payment that may have gone through (its settlement did not
 %% answer): the order is then {error, {payment_outcome_unknown, Sale}}, kept for
@@ -394,10 +399,15 @@ hold(P, #{order := Id, qty := Q, buyer := B} = Order) ->
             Price = maps:get(price, Order, Current),
             case take_quota(Prod, B, Q) of
                 ok ->
-                    case gather(Prod, #{order => Ref, qty => Q, price => Price, buyer => B, partial => true}) of
+                    case gather(Prod, #{order => Ref, qty => Q, price => Price, buyer => B, partial => true},
+                                maps:get(up_to, Order, false)) of
                         {ok, Holds} ->
-                            {ok, #{order => Id, product => P, qty => Q, price => Price, total => Q * Price,
-                                   buyer => B, holds => Holds, ref => Ref}};
+                            %% up_to: fewer than asked, perhaps; the quota not held given back
+                            Got = lists:sum([H || #{qty := H} <- Holds]),
+                            _ = Got < Q andalso give_quota(Prod, B, Q - Got),
+                            {ok, #{order => Id, product => P, qty => Got, price => Price, total => Got * Price,
+                                   buyer => B, holds => Holds, ref => Ref,
+                                   protocol => maps:get(protocol, Order, <<"direct">>)}};
                         Other ->
                             give_quota(Prod, B, Q),
                             %% sold out here: the peers' slices (sales_nodes), a forwarded order never again
@@ -440,6 +450,11 @@ remote_outcome(Node, Id, Receipt) ->
         _ -> unknown
     end.
 
+%% Whether product P may be bought here: from this node's slice, or a peer's (sales_nodes)
+%% that has not said it has none. quote/2's available is this node's slice only. What a
+%% front tells a buyer before an order (an x402 402, an A2A task, a catalog) is this.
+available(P) -> available_anywhere(P).
+
 %% a product sold out here and at every peer that says so (one that has not said: maybe not)
 available_anywhere(P) ->
     case quote(P, 1) of
@@ -450,21 +465,24 @@ available_anywhere(P) ->
     end.
 
 %% The order's sellers, from the one its reference hashes to (known-empty ones
-%% skipped), each holding what it can of what is left to hold.
-gather(#{sellers := Ss} = Prod, #{order := Ref} = Payload) ->
+%% skipped), each holding what it can of what is left to hold. UpTo: what they held,
+%% when it is less than asked (and not nothing), is the order's.
+gather(#{sellers := Ss} = Prod, #{order := Ref} = Payload, UpTo) ->
     N = tuple_size(Ss),
     Start = erlang:phash2(Ref, N),
-    gather(Prod, Payload, [element((Start + I) rem N + 1, Ss) || I <- lists:seq(0, N - 1)], [], false).
+    gather(Prod, Payload, [element((Start + I) rem N + 1, Ss) || I <- lists:seq(0, N - 1)], [], false, UpTo).
 
-gather(Prod, #{order := Ref}, [], Taken, Busy) ->
+gather(_Prod, _Payload, [], [_ | _] = Taken, _Busy, true) ->
+    {ok, lists:reverse(Taken)};
+gather(Prod, #{order := Ref}, [], Taken, Busy, _UpTo) ->
     unhold(Prod, Ref, Taken),
     case Busy of
         true -> {busy, cfg(retry_after_ms)};
         false -> {error, sold_out}
     end;
-gather(Prod, #{order := Ref, qty := Left} = Payload, [S | Rest], Taken, Busy) ->
+gather(Prod, #{order := Ref, qty := Left} = Payload, [S | Rest], Taken, Busy, UpTo) ->
     case ets:member(?EMPTY, S) of
-        true -> gather(Prod, Payload, Rest, Taken, Busy);
+        true -> gather(Prod, Payload, Rest, Taken, Busy, UpTo);
         false ->
             case cmd(Prod, S, reserve, Payload, <<"rsv/", Ref/binary>>) of
                 {St, #{status := accepted, figures := #{qty := Got, stock := Had}}} when St =:= accepted;
@@ -474,13 +492,13 @@ gather(Prod, #{order := Ref, qty := Left} = Payload, [S | Rest], Taken, Busy) ->
                     Taken1 = [#{seller => S, qty => Got} | Taken],
                     case Left - Got of
                         0 -> {ok, lists:reverse(Taken1)};
-                        Left1 -> gather(Prod, Payload#{qty := Left1}, Rest, Taken1, Busy)
+                        Left1 -> gather(Prod, Payload#{qty := Left1}, Rest, Taken1, Busy, UpTo)
                     end;
                 {_, #{reason_codes := Rs}} ->
                     case next(Rs) of
-                        empty -> ets:insert(?EMPTY, {S}), gather(Prod, Payload, Rest, Taken, Busy);
-                        next -> gather(Prod, Payload, Rest, Taken, Busy);
-                        busy -> gather(Prod, Payload, Rest, Taken, true);
+                        empty -> ets:insert(?EMPTY, {S}), gather(Prod, Payload, Rest, Taken, Busy, UpTo);
+                        next -> gather(Prod, Payload, Rest, Taken, Busy, UpTo);
+                        busy -> gather(Prod, Payload, Rest, Taken, true, UpTo);
                         stop -> unhold(Prod, Ref, Taken), {error, Rs}
                     end
             end
@@ -550,6 +568,9 @@ confirm(Id, Receipt) ->
                     {error, {paid_not_fulfilled, Sale#{unfulfilled => Unfulfilled}}}
             end,
             record(Id, {done, Result}),
+            %% paid: a sale in the feed (the money was taken; goods not delivered come back as
+            %% a refund when it is paid, as its own entry)
+            ok = feed(sale, Prod, Id, Sale),
             Result;
         [{_, {done, Result}, _}] -> Result;
         _ -> {error, unknown_order}
@@ -569,6 +590,17 @@ release(Id) ->
             forget(Id),
             ok;
         _ -> {error, unknown_order}
+    end.
+
+%% An order's holds given back at its sellers, as when they expire, while the desk still
+%% holds the order: its payment confirmed then is paid and not fulfilled (a refund owed).
+%% For tests and a test console (cse_console). -> ok | {error, not_held}
+expire_holds(Id) ->
+    case ets:lookup(?ORDERS, Id) of
+        [{_, {held, #{product := P, holds := Holds, ref := Ref}}, _}] ->
+            unhold(product_or_none(P), Ref, Holds),
+            ok;
+        _ -> {error, not_held}
     end.
 
 %% The orders whose payment's outcome is unknown: [#{order, at, why, total, buyer, ...}]
@@ -607,6 +639,56 @@ reconcile_one(Id, Outcome) ->
             end;
         0 -> {error, not_unsettled}
     end.
+
+%% -- the sales feed ---------------------------------------------------------------------------
+%%
+%% What this node's desk sold and refunded, in order, for the books elsewhere (an ERP):
+%%   sale     an order paid, as paid: its quantity, price, total, the payment's receipt
+%%   refund   a refund paid (by the desk's refunder, or recorded by hand): the quantity
+%%            refunded (maybe part of the order), the refund's own receipt
+%% Each entry has a seq, strictly increasing and never given twice, also across restarts
+%% with a durable store; kept feed_ttl_s (30 days). A reader keeps its last seq and asks
+%% for what follows (at least once: it books each (order, kind) once). An order whose
+%% payment is unknown is in it only once reconciled as paid. In a cluster, each node's
+%% desk has its own feed: the sales whose holds it took.
+
+%% Entries after seq After, at most Limit (1..1000): {Entries, Next}, Next the last seq
+%% given back, or After when there is nothing new.
+-spec sales_feed(non_neg_integer(), pos_integer()) -> {[map()], non_neg_integer()}.
+sales_feed(After, Limit) when is_integer(After), After >= 0, is_integer(Limit) ->
+    L = max(1, min(1000, Limit)),
+    Es = feed_after(ets:next(?FEED, After), L, []),
+    {[maps:remove(at_ms, E) || E <- Es], case Es of [] -> After; _ -> maps:get(seq, lists:last(Es)) end}.
+
+feed_after('$end_of_table', _, Acc) -> lists:reverse(Acc);
+feed_after(_, 0, Acc) -> lists:reverse(Acc);
+feed_after(Seq, N, Acc) ->
+    [{_, E}] = ets:lookup(?FEED, Seq),
+    feed_after(ets:next(?FEED, Seq), N - 1, [E | Acc]).
+
+feed(Kind, Prod, Id, #{product := P, qty := Q, price := Price} = X) ->
+    Cur = case Prod of #{currency := C} -> C; _ -> <<"USDC">> end,
+    Dec = case Prod of #{decimals := D} -> D; _ -> 6 end,
+    Seq = ets:update_counter(?FEED_SEQ, seq, 1),
+    At = now_ms(),
+    E = #{seq => Seq, kind => Kind, order => Id, product => P, qty => Q, price => Price, total => Q * Price,
+          currency => Cur, decimals => Dec, buyer => maps:get(buyer, X, null),
+          protocol => maps:get(protocol, X, <<"direct">>), receipt => maps:get(receipt, X, null),
+          at => list_to_binary(calendar:system_time_to_rfc3339(At, [{unit, millisecond}, {offset, "Z"}])),
+          at_ms => At},
+    true = ets:insert(?FEED, {Seq, E}),
+    case ?DURABLE of
+        true -> ok = dets:insert(?FEED_KEPT, [{Seq, E}, {hwm, Seq}]), dets:sync(?FEED_KEPT);
+        false -> ok
+    end.
+
+%% a refund paid: the quantity not delivered, at the order's price, with the refund's receipt.
+%% A payment owed back that was no sale (owe_refund/2: a drop's entry fee) is not in the feed,
+%% as its payment was not: no goods to return
+feed_refund(#{not_a_sale := true}, _) -> ok;
+feed_refund(#{order := Id, product := P, unfulfilled := Q} = Rf, Receipt) when is_integer(Q), Q > 0 ->
+    feed(refund, product_or_none(P), Id, Rf#{qty => Q, receipt => Receipt});
+feed_refund(_, _) -> ok.
 
 %% -- the warehouse ---------------------------------------------------------------------------
 %%
@@ -713,13 +795,26 @@ refunded(Id, Receipt) ->
         [{_, #{status := St} = Rf}] when St =/= refunded ->
             count(refunds_paid),
             keep_refund(Rf#{status := refunded, refund_receipt => Receipt}),
-            ok;
+            feed_refund(Rf, Receipt);
         [{_, _}] -> {error, already_refunded};
         [] -> {error, no_refund}
     end.
 
+%% A payment taken outside an order (a drop's entry fee, cse_drop), owed back: paid by the
+%% desk's refunder as an order's would be (refund_with), Id its own, once.
+%% Payment: #{product, buyer, receipt (the payment's: amount, asset, payer, network), total}
+%% -> ok | {error, already_owed}
+owe_refund(Id, #{product := _, buyer := _, receipt := _, total := T} = Payment) ->
+    case ets:member(?REFUNDS, Id) of
+        true -> {error, already_owed};
+        false ->
+            count(refunds_due),
+            owe(Id, (maps:with([product, buyer, receipt, total], Payment))#{qty => 1, unfulfilled => 1, price => T,
+                                                                             not_a_sale => true})
+    end.
+
 owe(Id, Sale) ->
-    keep_refund((maps:with([product, qty, unfulfilled, buyer, receipt, total, price], Sale))#{
+    keep_refund((maps:with([product, qty, unfulfilled, buyer, receipt, total, price, protocol, not_a_sale], Sale))#{
                   order => Id, status => due, attempts => 0, state => undefined, at => now_ms()}).
 
 keep_refund(#{order := Id} = Rf) ->
@@ -746,6 +841,7 @@ refund_done(Id, Answer, #{refunding := R, refund_backoff := B, ticks := T} = S) 
         {[{_, #{status := due} = Rf}], {ok, Receipt}} ->
             count(refunds_paid),
             keep_refund(Rf#{status := refunded, refund_receipt => Receipt}),
+            ok = feed_refund(Rf, Receipt),
             S1#{refund_backoff := maps:remove(Id, B)};
         {[{_, #{status := due} = Rf}], {failed, Why}} ->
             logger:error("[cse_sales] refund of ~s needs a person: ~0p", [Id, Why]),
@@ -890,7 +986,8 @@ count(K, N) -> counters:add(ctr(), idx(K), N).
 init(Opts) ->
     Cfg = maps:merge(#{max_in_flight => 10_000, buyer_rate_per_s => 20, retry_after_ms => 1000,
                        order_ttl_s => 3600, command_timeout_ms => 5000, reconcile_every_s => 10,
-                       refund_with => undefined, stock_event_ttl_s => 7 * 86400},
+                       refund_with => undefined, stock_event_ttl_s => 7 * 86400,
+                       feed_ttl_s => 30 * 86400},
                      maps:merge(application:get_env(cse, sales, #{}), Opts)),
     persistent_term:put(?CFG, Cfg),
     persistent_term:put(?CTR, counters:new(length(?C), [write_concurrency])),
@@ -902,6 +999,9 @@ init(Opts) ->
     %% the A2A purchases' tasks (cse_a2a): {TaskId, State, Task, AtMs}
     _ = ets:new(?REFUNDS, [named_table, public, set, {read_concurrency, true}]),
     _ = ets:new(?STOCK_EVENTS, [named_table, public, set, {write_concurrency, true}]),
+    _ = ets:new(?FEED, [named_table, public, ordered_set, {read_concurrency, true}]),
+    _ = ets:new(?FEED_SEQ, [named_table, public, set]),
+    true = ets:insert(?FEED_SEQ, {seq, 0}),
     _ = ets:new(?PEER_AVAIL, [named_table, public, set, {read_concurrency, true}]),
     _ = ets:new(cse_a2a_tasks, [named_table, public, set, {write_concurrency, true}, {read_concurrency, true}]),
     persistent_term:put({?MODULE, durable}, ese_store:durable()),
@@ -939,6 +1039,12 @@ handle_info(tidy, S) ->
          ets:delete(?STOCK_EVENTS, K),
          _ = ?DURABLE andalso dets:delete(?STOCK_EVENTS_KEPT, K)
      end || K <- ets:select(?STOCK_EVENTS, [{{'$1', '_', '$2'}, [{'<', '$2', EvOld}], ['$1']}])],
+    %% the sales feed past feed_ttl_s, by key; its seq stays given (the high-water mark)
+    FeedOld = Now - cfg(feed_ttl_s) * 1000,
+    [begin
+         ets:delete(?FEED, Seq),
+         _ = ?DURABLE andalso dets:delete(?FEED_KEPT, Seq)
+     end || Seq <- ets:select(?FEED, [{{'$1', #{at_ms => '$2'}}, [{'<', '$2', FeedOld}], ['$1']}])],
     %% finished orders past order_ttl_s, by key: a traversal of a file being written (dets'
     %% select_delete) fixes it, and every write meanwhile waits a millisecond
     [forget(Id) || Id <- ets:select(?ORDERS, [{{'$1', {done, '_'}, '$2'}, [{'<', '$2', Old}], ['$1']}])],
@@ -1101,6 +1207,13 @@ open_kept() ->
             {ok, _} = dets:open_file(?STOCK_EVENTS_KEPT, [{file, filename:join(Dir, "sales-stock-events.dets")},
                                                          {type, set}, {repair, true}]),
             true = ets:insert(?STOCK_EVENTS, dets:match_object(?STOCK_EVENTS_KEPT, '_')),
+            {ok, _} = dets:open_file(?FEED_KEPT, [{file, filename:join(Dir, "sales-feed.dets")}, {type, set},
+                                                 {repair, true}]),
+            Kept = dets:match_object(?FEED_KEPT, '_'),
+            true = ets:insert(?FEED, [E || {Seq, _} = E <- Kept, is_integer(Seq)]),
+            %% the last seq given, also past the entries dropped at their ttl: never given again
+            Last = lists:max([0 | [N || {hwm, N} <- Kept] ++ [Seq || {Seq, _} <- Kept, is_integer(Seq)]]),
+            true = ets:insert(?FEED_SEQ, {seq, Last}),
             _ = [restore(Prod) || application:get_env(ese, restore_on_start, false), {_, Prod} <- dets:match_object(?KEPT, '_')],
             ok;
         undefined -> ok

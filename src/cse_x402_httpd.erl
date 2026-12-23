@@ -23,8 +23,8 @@ stop(Pid) -> inets:stop(httpd, Pid).
 
 do(#mod{method = Method, request_uri = Uri, parsed_header = H, entity_body = Body, http_version = Ver,
         socket_type = Type, socket = Sock, init_data = #init_data{peername = Peer}}) ->
-    Path = hd(string:split(Uri, "?")),
-    Req = #{method => list_to_binary(Method), path => list_to_binary(Path),
+    {Path, Qs} = case string:split(Uri, "?") of [P, Q] -> {P, Q}; [P] -> {P, ""} end,
+    Req = #{method => list_to_binary(Method), path => list_to_binary(Path), qs => list_to_binary(Qs),
             headers => maps:from_list([{list_to_binary(string:lowercase(K)), list_to_binary(V)} || {K, V} <- H]),
             body => iolist_to_binary(Body), peer => peer(Peer)},
     {Code, Headers, Resp} = serve(Req),
@@ -49,6 +49,7 @@ encode(Body) -> {<<"application/json">>, iolist_to_binary(json:encode(Body))}.
 
 serve(#{path := Path} = Req) ->
     Handler = case Path of
+        <<"/console", _/binary>> -> cse_console;          %% a test node's console (off unless started)
         <<"/a2a", _/binary>> -> cse_a2a;
         <<"/.well-known/agent-card.json">> -> cse_a2a;
         _ -> case {cse_admin:route(Path), cse_commerce:route(Path)} of
@@ -57,11 +58,14 @@ serve(#{path := Path} = Req) ->
                  _ -> cse_admin
              end
     end,
-    try Handler:handle(Req)
-    catch C:E:St ->
-        logger:error("[cse_x402] ~0p:~0p ~0p", [C, E, St]),
-        {500, #{}, #{error => <<"internal error">>}}
-    end.
+    Resp = try Handler:handle(Req)
+           catch C:E:St ->
+               logger:error("[cse_x402] ~0p:~0p ~0p", [C, E, St]),
+               {500, #{}, #{error => <<"internal error">>}}
+           end,
+    %% a test node's console sees every exchange but its own (nothing when it is off)
+    _ = Handler =/= cse_console andalso cse_console:observe(Req, Resp),
+    Resp.
 
 %% the connecting address, for the desk's per-buyer rate
 peer({_Port, "unknown"}) -> undefined;

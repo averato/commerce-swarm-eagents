@@ -90,13 +90,14 @@ quote(P, Sku, Qty) ->
     case sold(P, Sku) of
         {ok, Prod} ->
             {ok, Q} = cse_sales:quote(Sku, Qty),
-            {ok, Q#{name => maps:get(name, Prod, Sku)}};
+            %% available from this node's slice or a peer's (sales_nodes)
+            {ok, Q#{name => maps:get(name, Prod, Sku), available => cse_sales:available(Sku)}};
         false -> {error, unknown_product}
     end.
 
 reserve(P, #{product := Sku} = Order) ->
     case sold(P, Sku) of
-        {ok, _} -> cse_sales:reserve(Order);
+        {ok, _} -> cse_sales:reserve(Order#{protocol => atom_to_binary(P)});
         false -> {error, unknown_product}
     end.
 
@@ -116,7 +117,7 @@ buy(P, Ctx, #{product := Sku} = Order, Steps) ->
                 {mpp, <<"mpp">>, Pr} when Pr =/= undefined -> O1#{buyer => <<"peer:", Pr/binary>>};
                 _ -> O1
             end,
-            cse_sales:buy(O2, Steps);
+            cse_sales:buy(O2#{protocol => atom_to_binary(P)}, Steps);
         false -> {error, unknown_product}
     end.
 
@@ -129,6 +130,6 @@ buy_lines(P, Ctx, Orders, Steps) ->
                 undefined -> Orders;
                 Peer -> [O#{rate_key => Peer} || O <- Orders]
             end,
-            cse_sales:buy_lines(Os, Steps);
+            cse_sales:buy_lines([O#{protocol => atom_to_binary(P)} || O <- Os], Steps);
         false -> {error, unknown_product}
     end.

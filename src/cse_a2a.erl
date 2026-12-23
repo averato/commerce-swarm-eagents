@@ -118,8 +118,9 @@ start(Msg, Meta, V, Req) ->
             Id = <<"ese-task-", (binary:encode_hex(crypto:strong_rand_bytes(12), lowercase))/binary>>,
             Ctx = case maps:get(<<"contextId">>, Msg, null) of C when is_binary(C), C =/= <<>> -> C; _ -> Id end,
             T0 = #{id => Id, ctx => Ctx, sku => maps:get(product, Prod), qty => Q},
-            case cse_sales:quote(maps:get(product, Prod), Q) of
-                {ok, #{available := false}} ->
+            %% sold out only when no node selling it has any (sales_nodes), not this one's slice
+            case cse_sales:available(maps:get(product, Prod)) of
+                false ->
                     %% sold out: no payment asked for
                     T = outcome({error, sold_out}, T0, Prod),
                     ets:insert(?TASKS, {Id, rejected, T, now_ms()}),
@@ -157,7 +158,7 @@ decide(#{sku := Sku, qty := Q} = T, Meta, Req) ->
     case Meta of
         #{?ST := <<"payment-submitted">>, <<"x402.payment.payload">> := #{} = Payload} ->
             Prod = cse_x402:sold(Sku),
-            outcome(cse_x402:purchase(Prod, Q, Payload, #{request => Req}), T, Prod);
+            outcome(cse_x402:purchase(Prod, Q, Payload, #{request => Req, protocol => <<"a2a">>}), T, Prod);
         #{?ST := <<"payment-rejected">>} ->
             T#{state => failed, x402 => <<"payment-rejected">>, text => <<"The buyer rejected the payment.">>,
                meta => #{}};

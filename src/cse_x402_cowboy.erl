@@ -32,7 +32,7 @@ stop(_) -> cowboy:stop_listener(?LISTENER).
 init(Req0, State) ->
     {ok, Body, Req1} = read(Req0, <<>>),
     {IP, _Port} = cowboy_req:peer(Req1),
-    Req = #{method => cowboy_req:method(Req1), path => cowboy_req:path(Req1),
+    Req = #{method => cowboy_req:method(Req1), path => cowboy_req:path(Req1), qs => cowboy_req:qs(Req1),
             headers => cowboy_req:headers(Req1), body => Body, peer => list_to_binary(inet:ntoa(IP))},
     {Code, Headers, Resp} = cse_x402_httpd:serve(Req),
     {CType, Out} = cse_x402_httpd:encode(Resp),

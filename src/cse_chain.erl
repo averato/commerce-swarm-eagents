@@ -13,9 +13,10 @@
 %% Transfer event of the same transaction where the money went.
 -module(cse_chain).
 
--export([used/4, transfer/7, transfer/8, rpc/3]).
+-export([used/4, transfer/7, transfer/8, rpc/3, pending_withdrawal/3]).
 
 -define(AUTHORIZATION_STATE, <<"0xe94a0102">>).   %% authorizationState(address,bytes32)
+-define(PENDING_WITHDRAWALS, <<"0xb7f06ebe">>).   %% pendingWithdrawals(bytes32), x402BatchSettlement's
 -define(AUTHORIZATION_USED, <<"0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5">>).
 -define(TRANSFER, <<"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef">>).
 
@@ -23,6 +24,16 @@ used(Rpc, Token, From, Nonce) ->
     Data = <<?AUTHORIZATION_STATE/binary, (word(From))/binary, (word(Nonce))/binary>>,
     case rpc(Rpc, <<"eth_call">>, [#{<<"to">> => Token, <<"data">> => Data}, <<"latest">>]) of
         {ok, <<"0x", Hex/binary>>} when byte_size(Hex) =:= 64 -> {ok, binary_to_integer(Hex, 16) =/= 0};
+        {ok, Other} -> {error, {unexpected, Other}};
+        E -> E
+    end.
+
+%% a batch-settlement channel's timed withdrawal, as the escrow contract has it:
+%% {ok, {Amount, InitiatedAt}} (InitiatedAt 0: none) | {error, Why}
+pending_withdrawal(Rpc, Contract, ChannelId) ->
+    Data = <<?PENDING_WITHDRAWALS/binary, (word(ChannelId))/binary>>,
+    case rpc(Rpc, <<"eth_call">>, [#{<<"to">> => Contract, <<"data">> => Data}, <<"latest">>]) of
+        {ok, <<"0x", Amount:64/binary, At:64/binary>>} -> {ok, {binary_to_integer(Amount, 16), binary_to_integer(At, 16)}};
         {ok, Other} -> {error, {unexpected, Other}};
         E -> E
     end.
@@ -70,18 +81,16 @@ first_paying([Tx | Rest], Rpc, Token, From, To, Value) ->
 
 %% JSON-RPC 2.0: {ok, Result} | {error, Why}
 rpc(Url, Method, Params) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
     Body = iolist_to_binary(json:encode(#{<<"jsonrpc">> => <<"2.0">>, <<"id">> => 1, <<"method">> => Method,
                                           <<"params">> => Params})),
-    case httpc:request(post, {binary_to_list(Url), [], "application/json", Body}, [{timeout, 20_000}],
-                       [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _, Resp}} ->
+    case cse_http:post(Url, [], Body, 20_000) of
+        {ok, 200, _, Resp} ->
             case catch json:decode(Resp) of
                 #{<<"result">> := R} -> {ok, R};
                 #{<<"error">> := E} -> {error, {rpc, E}};
                 _ -> {error, rpc_answer_malformed}
             end;
-        {ok, {{_, S, _}, _, Resp}} ->
+        {ok, S, _, Resp} ->
             case catch json:decode(Resp) of
                 #{<<"error">> := E} -> {error, {rpc, E}};
                 _ -> {error, {rpc_http, S}}

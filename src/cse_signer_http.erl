@@ -15,20 +15,18 @@
 address(#{address := A}) -> A.
 
 sign(Accepted, Resource, #{url := Url} = Opts) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
     Body = iolist_to_binary(json:encode(#{<<"x402Version">> => 2, <<"accepted">> => Accepted,
                                           <<"resource">> => Resource})),
     Headers = case maps:get(token, Opts, undefined) of
         undefined -> [];
         T -> [{"authorization", "Bearer " ++ binary_to_list(T)}]
     end,
-    case httpc:request(post, {binary_to_list(Url), Headers, "application/json", Body},
-                       [{timeout, maps:get(timeout_ms, Opts, 10_000)}], [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _, Resp}} ->
+    case cse_http:post(Url, Headers, Body, maps:get(timeout_ms, Opts, 10_000)) of
+        {ok, 200, _, Resp} ->
             case catch json:decode(Resp) of
                 #{} = P -> {ok, P};
                 _ -> {error, signer_answer_not_json}
             end;
-        {ok, {{_, Code, _}, _, Resp}} -> {error, {signer_refused, Code, Resp}};
+        {ok, Code, _, Resp} -> {error, {signer_refused, Code, Resp}};
         {error, Why} -> {error, {signer_unreachable, Why}}
     end.

@@ -15,6 +15,8 @@
 %%   POST /admin/orders/<id>/reconcile        {"outcome": "paid", "receipt": {...}} | {"outcome": "not_paid"}
 %%   GET  /admin/refunds                      the refunds
 %%   POST /admin/refunds/<id>/refunded        {"receipt": {...}}: paid outside eSE
+%%   GET  /admin/sales?after=<seq>&limit=<n>  the sales feed: sales and refunds paid, in order, after seq
+%%                                            (limit 100 by default, at most 1000) -> {"entries", "next"}
 %%   GET  /metrics                            Prometheus' text format
 %%
 %% Each needs its Bearer token: the app env admin_token for /admin, metrics_token for
@@ -35,13 +37,20 @@ handle(#{path := Path, method := M} = Req) ->
         false -> {401, #{<<"www-authenticate">> => <<"Bearer">>}, #{error => <<"unauthorized">>}};
         true when Area =:= metrics -> {200, #{}, {raw, <<"text/plain; version=0.0.4">>, metrics()}};
         true ->
-            try admin(M, binary:split(Path, <<"/">>, [global, trim_all]), body(Req)) of
+            try admin(M, binary:split(Path, <<"/">>, [global, trim_all]), input(M, Req)) of
                 {Code, Body} -> {Code, #{}, jsonable(Body)}
             catch C:E ->
                 logger:error("[cse_admin] ~s ~s: ~0p:~0p", [M, Path, C, E]),
                 {400, #{}, #{error => <<"bad request">>}}
             end
     end.
+
+%% a GET's query (its parameters), anything else's JSON body
+input(<<"GET">>, Req) -> maps:from_list(uri_string:dissect_query(maps:get(qs, Req, <<>>)));
+input(_, Req) -> body(Req).
+
+int(B, Default) when is_binary(B) -> try binary_to_integer(B) catch _:_ -> Default end;
+int(_, Default) -> Default.
 
 allowed(none, _) -> false;
 allowed(Area, #{headers := H}) ->
@@ -58,6 +67,16 @@ allowed(_, _) -> false.
 same(A, B) when byte_size(A) =:= byte_size(B) -> crypto:hash_equals(A, B);
 same(_, _) -> false.
 
+%% the sales feed: whoever keeps the books elsewhere reads what follows its last seq
+admin(<<"GET">>, [<<"admin">>, <<"sales">>], Q) ->
+    After = int(maps:get(<<"after">>, Q, <<"0">>), 0),
+    Limit = int(maps:get(<<"limit">>, Q, <<"100">>), 100),
+    case After >= 0 andalso Limit >= 1 of
+        true ->
+            {Entries, Next} = cse_sales:sales_feed(After, Limit),
+            {200, #{entries => Entries, next => Next}};
+        false -> {400, #{error => <<"after: 0 or more; limit: 1 to 1000">>}}
+    end;
 admin(<<"GET">>, [<<"admin">>, <<"stats">>], _) -> {200, cse_sales:stats()};
 admin(<<"GET">>, [<<"admin">>, <<"products">>], _) -> {200, #{products => cse_sales:products()}};
 admin(<<"POST">>, [<<"admin">>, <<"products">>], B) ->

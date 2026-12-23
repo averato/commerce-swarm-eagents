@@ -1,0 +1,110 @@
+#!/usr/bin/env escript
+%% -*- erlang -*-
+%% x402's batch-settlement on Base Sepolia (test USDC, no real money), both sides in this VM:
+%% an eSE seller (cse_sales, cse_channels) whose facilitator is x402.org, and an eSE buyer
+%% (cse_wallet with channels) paying it over x402 as over HTTP. The buyer deposits once,
+%% buys COUNT times with vouchers, then the seller claims them in one batch and sweeps the
+%% claimed amount to PAY_TO. Nothing here holds a key:
+%%   - the buyer's signer (SIGNER_*) signs its deposit (EIP-3009) and vouchers (EIP-712);
+%%   - the seller's receiver authorizer (AUTH_SIGNER_*, default the same signer and account)
+%%     signs the claim batch (EIP-712 ClaimBatch): x402.org's facilitator has no authorizer of
+%%     its own.
+%% Both are typed-data signers (POST /typed_data), such as eagent's eagent-signer, which signs
+%% x402's batch-settlement deposit, Voucher and ClaimBatch on a test network (its limits:
+%% with --max-per-payment, raise it to DEPOSIT, which it signs as one transfer).
+%%
+%%   SIGNER_URL=http://127.0.0.1:8425 SIGNER_ADDRESS=0x... SIGNER_TOKEN=... PAY_TO=0x... \
+%%   [AUTH_SIGNER_URL=... AUTH_SIGNER_ADDRESS=0x... AUTH_SIGNER_TOKEN=...] \
+%%   [AMOUNT=1000] [COUNT=100] [DEPOSIT=AMOUNT*COUNT] [FACILITATOR=https://x402.org/facilitator] \
+%%   tools/x402-testnet-batch
+%%
+%% AMOUNT: USDC units a purchase (1000 = 0.001 USDC); DEPOSIT: the channel's deposit.
+%% DRY=1: the same run against the test stand-ins (cse_test_facilitator, a typed-data signer
+%% stand-in, compiled from test/ here), no network and no key.
+main(_) ->
+    Root = filename:dirname(filename:dirname(filename:absname(escript:script_name()))),
+    Dry = os:getenv("DRY") =:= "1",
+    [true = code:add_patha(filename:join([Root, "_build", "default", "lib", L, "ebin"])) || L <- ["ese", "cse"]],
+    %% the stand-ins, compiled from test/ here (rebar3 builds test/ only for its tests)
+    _ = Dry andalso [begin
+                         {ok, M, Bin} = compile:file(filename:join([Root, "test", F]), [binary, report]),
+                         {module, M} = code:load_binary(M, F, Bin)
+                     end || F <- ["cse_test_facilitator.erl", "cse_test_typed_httpd.erl"]],
+    Env = fun(K, D) -> case os:getenv(K) of false when D =:= none -> fail(K); false -> D; V -> list_to_binary(V) end end,
+    Amount = binary_to_integer(Env("AMOUNT", <<"1000">>)),
+    Count = binary_to_integer(Env("COUNT", <<"100">>)),
+    Deposit = binary_to_integer(Env("DEPOSIT", integer_to_binary(Amount * Count))),
+    {Signer, Authorizer, PayTo, Facilitator} = case Dry of
+        true -> dry();
+        false ->
+            S = #{url => Env("SIGNER_URL", none), address => Env("SIGNER_ADDRESS", none), token => Env("SIGNER_TOKEN", none)},
+            A = #{url => Env("AUTH_SIGNER_URL", maps:get(url, S)), address => Env("AUTH_SIGNER_ADDRESS", maps:get(address, S)),
+                  token => Env("AUTH_SIGNER_TOKEN", maps:get(token, S))},
+            {S, A, Env("PAY_TO", none), {http, Env("FACILITATOR", <<"https://x402.org/facilitator">>)}}
+    end,
+    application:load(ese),
+    [application:set_env(ese, K, V) || {K, V} <- [{entity, cse_sales_entity}, {safety_rules, cse_sales_rules},
+                                                   {metrics, false}]],
+    ok = application:set_env(cse, x402, #{pay_to => PayTo, facilitator => Facilitator, resource_base => <<"http://cse.test">>,
+                                          schemes => [exact, batch], batch_authorizer_signer => Authorizer,
+                                          batch_min_deposit => integer_to_binary(Amount), batch_tick_ms => 3_600_000}),
+    {ok, _} = ese_sup:start_link(),
+    {ok, _} = cse_sales:start_link(#{buyer_rate_per_s => 1000}),    %% one buyer, buying in a loop
+    {ok, _} = cse_channels:start_link(),
+    {ok, _} = cse_sales:add_product(#{product => <<"probe">>, name => <<"Testnet probe">>, stock => Count,
+                                      price => Amount, sellers => 1, protocols => [x402]}),
+    {ok, _} = cse_wallet:start_link(),
+    ok = cse_wallet:open(<<"buyer">>, #{signer => {cse_signer_typed, Signer}, max_per_payment => Amount,
+                                       max_per_period => Amount * Count,
+                                       channels => #{deposit => Deposit, max_deposit => Deposit}}),
+    Shop = fun(M, <<"http://cse.test", Path/binary>>, H, B) ->
+                   {St, Hs, Body} = cse_x402:handle(#{method => M, path => Path, headers => H, body => B,
+                                                      peer => <<"127.0.0.1">>}),
+                   {ok, St, Hs, iolist_to_binary(json:encode(Body))}
+           end,
+    io:format("~b purchases of ~b USDC units from ~s, paid by ~s through one channel (deposit ~b); claims "
+              "authorized by ~s~n", [Count, Amount, PayTo, maps:get(address, Signer), Deposit, maps:get(address, Authorizer)]),
+    T0 = erlang:monotonic_time(millisecond),
+    Buy = fun Buy(I) ->
+        case cse_x402_client:request(<<"buyer">>, <<"POST">>, <<"http://cse.test/orders">>,
+                                     #{<<"sku">> => <<"probe">>, <<"qty">> => 1}, #{http => Shop}) of
+            {ok, #{status := 201, receipt := #{<<"transaction">> := Tx}}} when I =:= 1 ->
+                io:format("1: the deposit, settled: ~s~n", [tx_link(Tx)]);
+            {ok, #{status := 201}} -> ok;
+            {busy, Ms} -> timer:sleep(Ms), Buy(I);
+            Other -> io:format("~b: not bought: ~p~n", [I, Other]), halt(1)
+        end
+    end,
+    [Buy(I) || I <- lists:seq(1, Count)],
+    io:format("~b bought in ~b ms (vouchers, no transfer)~n", [Count, erlang:monotonic_time(millisecond) - T0]),
+    [#{id := Cid, charged := Charged}] = cse_channels:channels(),
+    io:format("channel ~s: ~b charged~n", [Cid, Charged]),
+    case cse_channels:claim_now() of
+        {ok, #{claimed := 1, swept := Swept}} ->
+            {ok, #{claimed := Claimed}} = cse_channels:channel(Cid),
+            io:format("claimed: ~b of ~b, in one claim; swept to ~s: ~p~n", [Claimed, Charged, PayTo, Swept]),
+            [io:format("  ~s: ~s~n", [T, tx_link(maps:get(transaction, P, <<>>))])
+             || #{event_type := T} = E <- ese_events:since(0, [batch_claimed, batch_swept], 10),
+                P <- [maps:get(payload, E, #{})]];
+        Other -> io:format("claim: ~p~n", [Other]), halt(1)
+    end.
+
+%% the stand-ins: a facilitator module and a typed-data signer over HTTP (no key, no network)
+dry() ->
+    ets:new(cse_test_x402, [named_table, public]),
+    ets:new(cse_test_typed, [named_table, public]),
+    {ok, _} = application:ensure_all_started(inets),
+    Dir = filename:basedir(user_cache, "ese-testnet-dry"),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    {ok, H} = inets:start(httpd, [{port, 0}, {bind_address, {127, 0, 0, 1}}, {server_name, "t"},
+                                  {server_root, Dir}, {document_root, Dir}, {modules, [cse_test_typed_httpd]}]),
+    [{port, Port}] = httpd:info(H, [port]),
+    Url = list_to_binary("http://127.0.0.1:" ++ integer_to_list(Port)),
+    {#{url => Url, address => <<"0x00000000000000000000000000000000000000b0">>, token => <<"t">>},
+     #{url => Url, address => <<"0x00000000000000000000000000000000000000f2">>, token => <<"t">>},
+     <<"0x00000000000000000000000000000000000000aa">>, cse_test_facilitator}.
+
+tx_link(<<"0x", _/binary>> = Tx) -> <<"https://sepolia.basescan.org/tx/", Tx/binary>>;
+tx_link(Tx) -> Tx.
+
+fail(K) -> io:format(standard_error, "~s is needed (see the header)~n", [K]), halt(2).

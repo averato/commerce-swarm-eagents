@@ -45,8 +45,13 @@ pay(Buyer, #{<<"accepts">> := Accepts} = Req, Http, Method, Url, H0, Body) ->
         {ok, Accepted} ->
             case cse_wallet:pay(Buyer, Accepted, maps:get(<<"resource">>, Req, #{})) of
                 {ok, Payload, Hold} ->
-                    paid(Http(Method, Url, H0#{<<"payment-signature">> => cse_x402:encode(Payload)}, Body),
-                         Payload, Hold);
+                    case paid(Http(Method, Url, H0#{<<"payment-signature">> => cse_x402:encode(Payload)}, Body),
+                              Payload, Hold) of
+                        %% batch-settlement: the seller's state of the channel was not this ledger's,
+                        %% now resynced (cse_buyer_channels:resync/2): paid again, once
+                        {error, {not_paid, _, {resynced, _}}} -> pay_once(Buyer, Http, Method, Url, H0, Body);
+                        R -> R
+                    end;
                 {error, _} = E -> E
             end;
         {error, _} = E -> E
@@ -54,13 +59,45 @@ pay(Buyer, #{<<"accepts">> := Accepts} = Req, Http, Method, Url, H0, Body) ->
 pay(_, _, _, _, _, _, _) ->
     {error, payment_required_malformed}.
 
+pay_once(Buyer, Http, Method, Url, H0, Body) ->
+    case Http(Method, Url, H0, Body) of
+        {ok, 402, H, B} ->
+            case required(H, B) of
+                #{<<"accepts">> := Accepts} = Req ->
+                    case cse_wallet:choose(Buyer, Accepts) of
+                        {ok, Accepted} ->
+                            case cse_wallet:pay(Buyer, Accepted, maps:get(<<"resource">>, Req, #{})) of
+                                {ok, Payload, Hold} ->
+                                    paid(Http(Method, Url, H0#{<<"payment-signature">> => cse_x402:encode(Payload)}, Body),
+                                         Payload, Hold);
+                                {error, _} = E -> E
+                            end;
+                        {error, _} = E -> E
+                    end;
+                _ -> {error, payment_required_malformed}
+            end;
+        {ok, S, H, B} -> {ok, #{status => S, headers => H, body => json(B), paid => false, receipt => null}};
+        {error, Why} -> {error, {unreachable, Why}}
+    end.
+
 %% The seller's answer to a request with its payment.
 paid(Ans, Payload, Hold) -> paid(Ans, Payload, Hold, false).
 
 paid({ok, S, H, B}, _Payload, Hold, _Resent) when S >= 200, S < 300 ->
     Receipt = receipt(H),
-    ok = cse_wallet:commit(Hold, Receipt),
-    {ok, #{status => S, headers => H, body => json(B), paid => true, receipt => Receipt}};
+    %% batch-settlement: an answer to an earlier payment with this same voucher (this buyer's
+    %% ledger was behind) is not this one's: not committed, the ledger resynced
+    case is_map_key(channel, Hold) andalso cse_buyer_channels:replayed(maps:get(channel, Hold), Receipt) of
+        {replayed, Adopted} ->
+            ok = cse_wallet:refund(Hold),
+            case Adopted of
+                ok -> {error, {not_paid, S, {resynced, replayed}}};
+                {error, Why} -> {error, {not_paid, S, Why}}
+            end;
+        _ ->
+            ok = cse_wallet:commit(Hold, Receipt),
+            {ok, #{status => S, headers => H, body => json(B), paid => true, receipt => Receipt}}
+    end;
 paid({ok, 429, _H, _B}, Payload, Hold, true) ->
     %% resent: its first sending may still be settling
     {error, {outcome_unknown, #{payload => Payload, hold => Hold, status => 429}}};
@@ -73,25 +110,38 @@ paid({ok, 429, H, _B}, _Payload, Hold, false) ->
 paid({ok, S, H, B}, Payload, Hold, _Resent) when S >= 500 ->
     case receipt(H) of
         #{<<"success">> := true} = R -> ok = cse_wallet:commit(Hold, R), {error, {paid_not_fulfilled, R, json(B)}};
-        _ -> {error, {outcome_unknown, #{payload => Payload, hold => Hold, status => S}}}
+        _ -> ok = cse_wallet:outcome_unknown(Hold),
+             {error, {outcome_unknown, #{payload => Payload, hold => Hold, status => S}}}
     end;
 paid({ok, 409, _H, B} = Ans, Payload, Hold, _Resent) ->
     case json(B) of
         %% the first sending of this payment is still being settled: not refunded
         #{<<"code">> := <<"in_progress">>} ->
+            ok = cse_wallet:outcome_unknown(Hold),
             {error, {outcome_unknown, #{payload => Payload, hold => Hold, status => 409}}};
         _ -> not_paid(Ans, Hold)
     end;
 paid({ok, _S, _H, _B} = Ans, _Payload, Hold, _Resent) ->
     not_paid(Ans, Hold);
 paid({error, Why}, Payload, Hold, _Resent) ->
+    ok = cse_wallet:outcome_unknown(Hold),
     {error, {outcome_unknown, #{payload => Payload, hold => Hold, transport => Why}}}.
 
 not_paid({ok, S, H, B}, Hold) ->
     %% 402 again, 409 sold out, 400: the seller did not settle it
     ok = cse_wallet:refund(Hold),
     Why = case S of
-        402 -> case required(H, B) of #{<<"error">> := E} -> E; _ -> json(B) end;
+        402 ->
+            case required(H, B) of
+                #{<<"error">> := <<"invalid_batch_settlement_evm_cumulative_amount_mismatch">> = E} = Req
+                  when is_map_key(channel, Hold) ->
+                    case cse_buyer_channels:resync(maps:get(channel, Hold), Req) of
+                        ok -> {resynced, E};
+                        _ -> E
+                    end;
+                #{<<"error">> := E} -> E;
+                _ -> json(B)
+            end;
         _ -> json(B)
     end,
     {error, {not_paid, S, Why}}.
@@ -117,15 +167,5 @@ json(B) -> B.
 
 %% httpc, its headers lowercase binaries both ways
 http(Method, Url, Headers, Body) ->
-    {ok, _} = application:ensure_all_started([inets, ssl]),
-    Hs = [{binary_to_list(K), binary_to_list(V)} || K := V <- maps:remove(<<"content-type">>, Headers)],
-    Req = case Method of
-        <<"GET">> -> {binary_to_list(Url), Hs};
-        _ -> {binary_to_list(Url), Hs, "application/json", Body}
-    end,
-    M = list_to_atom(string:lowercase(binary_to_list(Method))),
-    case httpc:request(M, Req, [{timeout, 60_000}], [{body_format, binary}]) of
-        {ok, {{_, S, _}, RH, RB}} ->
-            {ok, S, maps:from_list([{list_to_binary(string:lowercase(K)), list_to_binary(V)} || {K, V} <- RH]), RB};
-        {error, Why} -> {error, Why}
-    end.
+    Hs = [{K, V} || K := V <- maps:remove(<<"content-type">>, Headers)],
+    cse_http:request(list_to_existing_atom(string:lowercase(binary_to_list(Method))), Url, Hs, Body, 60_000).
